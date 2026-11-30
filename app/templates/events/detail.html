@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}{{ event.name }} — {{ request.state.cfg.name }}{% endblock %}
+{% block content %}
+<h1 class="page-title">{{ event.name }}</h1>
+<p class="muted">
+  Status: <span class="badge">{{ event.status }}</span>
+  · {{ counts.challenges }} challenges · {{ counts.solves }} solves · {{ counts.submissions }} submissions
+  {% if event.archived_at %}· archived {{ event.archived_at | ist("%d %b %Y %H:%M") }} IST{% endif %}
+</p>
+{% if event.status == "archived" %}
+  <div class="banner-warn">This event is archived. Its data is preserved here, and submissions are closed.</div>
+{% endif %}
+
+<h2>Leaderboard</h2>
+<div class="table-responsive cyber-card table-card">
+  <table class="table cyber-table">
+    <thead><tr><th>Rank</th><th>Player</th><th>Points</th><th>Solves</th></tr></thead>
+    <tbody>
+    {% for r in leaderboard %}
+      <tr>
+        <td>#{{ loop.index }}</td>
+        <td>{{ r.username }}</td>
+        <td>{{ r.points }}</td>
+        <td>{{ r.solve_count }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="4" class="muted">No scores yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<h2>Challenges</h2>
+<div class="board-grid">
+  {% for item in challenges %}
+    <a class="chal-card" href="/challenges/{{ item.challenge.id }}">
+      <div class="chal-title">{{ item.challenge.title }}</div>
+      <div class="chal-meta"><span class="badge">{{ item.challenge.category }}</span></div>
+      <div class="chal-stats">
+        <span>{{ item.challenge.points }} pts</span>
+        <span>{{ item.solves }} solves</span>
+      </div>
+    </a>
+  {% else %}
+    <p class="muted">No challenges in this event yet.</p>
+  {% endfor %}
+</div>
+
+<h2>Recent solves</h2>
+<table class="table">
+  <thead><tr><th>Time (IST)</th><th>Player</th><th>Challenge</th><th>Points</th></tr></thead>
+  <tbody>
+  {% for solve, username, title in recent_solves %}
+    <tr>
+      <td>{{ solve.solved_at | ist("%d %b %H:%M") }}</td>
+      <td>{{ username }}</td>
+      <td>{{ title }}</td>
+      <td>{{ solve.points_awarded }}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="4" class="muted">No solves yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

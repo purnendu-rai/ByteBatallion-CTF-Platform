@@ -21,7 +21,11 @@
     </div>
   {% endif %}
 
-  {% if not can_view %}
+  {% if announcing_soon %}
+    <div class="cyber-card empty-scoreboard-card">
+      <p class="muted">Next CTF Week — Announcing Soon. No event is live right now; previous events are available in the archive.</p>
+    </div>
+  {% elif not can_view %}
     <div class="cyber-card empty-scoreboard-card">
       <p class="muted">The scoreboard is hidden right now. Check back later!</p>
     </div>
@@ -63,7 +67,7 @@
       </div>
 
       <div class="score-graph-viewport">
-        <svg id="score-graph" data-src="/scoreboard/top10.json{% if show_teams %}?mode=teams{% else %}?mode=players{% endif %}" role="img"
+        <svg id="score-graph" data-src="/scoreboard/top10.json?{% if show_teams %}mode=teams{% else %}mode=players{% endif %}{% if selected_event %}&event={{ selected_event.id }}{% endif %}" role="img"
              aria-label="Score progression graph"></svg>
         <div id="score-graph-tooltip" class="cyber-tooltip"></div>
       </div>

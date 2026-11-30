@@ -22,7 +22,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import TEAM_MAX, Team, TeamMembership, User, get_config
+from app.models import TEAM_MAX, Team, TeamMembership, User, active_event, events_exist, get_config
 from app.routes.scoreboard import player_team, ranked_teams
 from app.security import require_user, verify_csrf
 
@@ -87,7 +87,7 @@ def teams_page(
         context={
             "team": team,
             "members": members,
-            "rows": ranked_teams(db),
+            "rows": ranked_teams(db, event_id=(active_event(db).id if active_event(db) else (-1 if events_exist(db) else None))),
             "teams_mode": True,
             "msg": msg,
         },

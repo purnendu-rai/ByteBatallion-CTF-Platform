@@ -111,6 +111,9 @@ def _add_missing_columns() -> None:
         "challenges": {
             "flag_sha256": "VARCHAR(64)",
             "max_attempts": "INTEGER",
+            # Event/season system: existing rows stay NULL until the
+            # admin archives them into Event 1.
+            "event_id": "INTEGER",
         },
         # NOT NULL DEFAULT 0 so pre-existing solves read as False —
         # a plain nullable BOOLEAN would leave them NULL, and

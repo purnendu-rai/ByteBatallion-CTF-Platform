@@ -82,6 +82,29 @@ class UserSession(Base):
 CHALLENGE_CATEGORIES = ["web", "crypto", "forensics", "pwn", "rev", "osint", "misc"]
 
 
+class Event(Base):
+    """One CTF week/season.
+
+    Challenges belong to an event through `Challenge.event_id`. Solves,
+    submissions, hint unlocks and files stay attached to their challenge,
+    so archiving an event preserves the full history without copying or
+    deleting player data. A fresh event therefore starts with a fresh
+    leaderboard simply because scoreboard queries filter by event.
+    """
+
+    __tablename__ = "events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    slug: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    # draft | live | archived
+    status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Challenge(Base):
     __tablename__ = "challenges"
 
@@ -92,6 +115,12 @@ class Challenge(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     points: Mapped[int] = mapped_column(Integer, default=100)
     author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    # Event/season this challenge belongs to. NULL means legacy data from
+    # before the event system; the admin archive action assigns those rows
+    # to Event 1 without deleting or rewriting solves/submissions.
+    event_id: Mapped[int | None] = mapped_column(
+        ForeignKey("events.id"), nullable=True, index=True
+    )
     # e.g. `BB{web_sqli_{RAND:12}}` — validated in Phase 3 (flag engine).
     flag_template: Mapped[str] = mapped_column(String(255), default="")
     # SHA-256 of the SINGLE challenge flag the admin sets when creating the
@@ -288,6 +317,53 @@ def set_config(db: Session, key: str, value: str) -> None:
     db.commit()
 
 
+def events_exist(db: Session) -> bool:
+    return db.query(Event.id).first() is not None
+
+
+def active_event(db: Session) -> Event | None:
+    """The currently live event, if the event system has been started."""
+    raw = get_config(db, "active_event_id", "")
+    if raw.isdigit():
+        event = db.get(Event, int(raw))
+        if event is not None and event.status == "live":
+            return event
+    return (
+        db.query(Event)
+        .filter(Event.status == "live")
+        .order_by(Event.id.desc())
+        .first()
+    )
+
+
+def announcing_soon(db: Session) -> bool:
+    """True once events exist but none is live.
+
+    Before any event is created the platform keeps its legacy behaviour,
+    so existing installs/tests do not suddenly hide every challenge.
+    """
+    return events_exist(db) and active_event(db) is None
+
+
+def default_challenge_event_id(db: Session) -> int | None:
+    """Event new admin-created challenges should belong to.
+
+    Prefer the live event; otherwise use the newest draft so an admin can
+    prepare the next CTF week before starting it. Legacy installs with no
+    events keep NULL.
+    """
+    event = active_event(db)
+    if event is not None:
+        return event.id
+    draft = (
+        db.query(Event)
+        .filter(Event.status == "draft")
+        .order_by(Event.id.desc())
+        .first()
+    )
+    return draft.id if draft is not None else None
+
+
 def _parse_config_dt(raw: str) -> datetime | None:
     if not raw:
         return None
@@ -316,6 +392,8 @@ def ctf_state(db: Session) -> dict:
         "start": start,
         "end": end,
         "phase": phase,
+        "active_event_id": active_event(db).id if active_event(db) else None,
+        "announcing_soon": announcing_soon(db),
         "registration_open": get_config(db, "registration_open", "true") == "true",
         "scoreboard_visible": get_config(db, "scoreboard_visible", "true") == "true",
         # Phase 6: when OFF the platform runs solo only; turning it on

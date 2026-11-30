@@ -1,0 +1,56 @@
+{% extends "admin/base.html" %}
+{% block title %}Admin — Events{% endblock %}
+{% block admin_content %}
+<section class="admin-section">
+  <h1 class="page-title">Events</h1>
+  {% if msg %}<div class="banner-ok">{{ msg }}</div>{% endif %}
+  <p class="muted">Archive the current CTF week, prepare the next one as a draft, then start it when ready. Archiving never deletes challenges, solves or submissions.</p>
+
+  <h2>Archive current data</h2>
+  <p class="muted">Legacy challenges without an event: {{ legacy_challenges }}. This assigns them to an archived event and switches the public site to “Announcing Soon”.</p>
+  <form method="post" action="/admin/events/archive-current" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+    <input type="text" name="name" value="Event 1" maxlength="200">
+    <button type="submit">Archive current data</button>
+  </form>
+
+  <h2>Create next event</h2>
+  <form method="post" action="/admin/events/create" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+    <input type="text" name="name" placeholder="CTF Week 2" maxlength="200" required>
+    <button type="submit">Create draft event</button>
+  </form>
+
+  <h2>All events</h2>
+  <table class="table">
+    <thead><tr><th>Event</th><th>Status</th><th>Challenges</th><th>Solves</th><th>Submissions</th><th>Actions</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <td><a href="/events/{{ row.event.id }}">{{ row.event.name }}</a></td>
+        <td><span class="badge">{{ row.event.status }}</span>{% if active_event and active_event.id == row.event.id %} <span class="badge badge-ok">live</span>{% endif %}</td>
+        <td>{{ row.challenges }}</td>
+        <td>{{ row.solves }}</td>
+        <td>{{ row.submissions }}</td>
+        <td>
+          {% if row.event.status != "live" %}
+          <form method="post" action="/admin/events/{{ row.event.id }}/start" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+            <button type="submit">Start</button>
+          </form>
+          {% endif %}
+          {% if row.event.status != "archived" %}
+          <form method="post" action="/admin/events/{{ row.event.id }}/archive" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+            <button type="submit">Archive</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">No events yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

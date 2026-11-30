@@ -3,7 +3,12 @@
 {% block content %}
 <h1 class="page-title">Challenges</h1>
 
-{% if cfg.phase == "before" %}
+{% if announcing_soon %}
+  <div class="banner-warn">
+    <p style="margin: 0 0 6px">Next CTF Week — Announcing Soon</p>
+    <p style="margin: 0" class="muted">No event is live right now. Previous events are available in the archive.</p>
+  </div>
+{% elif cfg.phase == "before" %}
   <div class="banner-warn">
     <p style="margin: 0 0 6px">The CTF has not started yet{% if show_cards %} (players see this countdown){% endif %}.</p>
     <p style="margin: 0" class="countdown-big" data-countdown-to="{{ cfg.start.isoformat() }}">{{ cfg.start | ist("%d %b %Y %H:%M") }} IST</p>

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Events — {{ request.state.cfg.name }}{% endblock %}
+{% block content %}
+<h1 class="page-title">Events</h1>
+<p class="muted">Live and archived CTF weeks. Archived events keep their challenges, solves, submissions and final leaderboard.</p>
+
+{% if rows %}
+  <div class="board-grid">
+    {% for row in rows %}
+      <a class="chal-card" href="/events/{{ row.event.id }}">
+        <div class="chal-title">{{ row.event.name }}</div>
+        <div class="chal-meta">
+          <span class="badge">{{ row.event.status }}</span>
+          {% if active_event and active_event.id == row.event.id %}<span class="badge badge-ok">live now</span>{% endif %}
+        </div>
+        <div class="chal-stats">
+          <span>{{ row.challenges }} challenges</span>
+          <span>{{ row.solves }} solves</span>
+          <span>{{ row.submissions }} submissions</span>
+        </div>
+      </a>
+    {% endfor %}
+  </div>
+{% else %}
+  <p class="muted">No events have been created yet.</p>
+{% endif %}
+{% endblock %}

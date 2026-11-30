@@ -13,7 +13,7 @@ from app.config import get_settings
 from app.create_admin import bootstrap_admin_from_env
 from app.database import SessionLocal, get_db, init_db
 from app.models import Page, load_public_config
-from app.routes import admin, auth, challenges, notifications, pages, scoreboard, settings, submit, teams
+from app.routes import admin, auth, challenges, events, notifications, pages, scoreboard, settings, submit, teams
 from app.security import (
     CSRF_COOKIE,
     SESSION_MAX_AGE,
@@ -44,7 +44,7 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 # Routers are filled in phase by phase (brief, Section 4).
 for router in (
     auth.router, challenges.router, submit.router, scoreboard.router,
-    admin.router, teams.router, pages.router, settings.router,
+    events.router, admin.router, teams.router, pages.router, settings.router,
     notifications.router,
 ):
     app.include_router(router)

@@ -24,6 +24,8 @@ from app.models import (
     Solve,
     Submission,
     User,
+    active_event,
+    announcing_soon,
     ctf_state,
     normalized_hints,
 )
@@ -47,7 +49,9 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
     (Phase 5)."""
     cfg = ctf_state(db)
     is_admin = user.role == "admin"
-    show_cards = cfg["phase"] != "before" or is_admin
+    event = active_event(db)
+    soon = announcing_soon(db)
+    show_cards = (cfg["phase"] != "before" or is_admin) and (not soon or is_admin)
     groups: list[tuple[str, list[dict]]] = []
     first_bloods: dict[int, str] = {}
     solved_ids: set[int] = set()
@@ -55,23 +59,31 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
         # Challenges this player has already solved — the board marks
         # their cards green with a [SOLVED] badge. A rejected solve
         # does not count as solved.
-        solved_ids = {
-            row.challenge_id
-            for row in db.query(Solve.challenge_id)
-            .filter(Solve.user_id == user.id, Solve.is_rejected.is_(False)).all()
-        }
+        solved_query = (
+            db.query(Solve.challenge_id)
+            .join(Challenge, Challenge.id == Solve.challenge_id)
+            .filter(Solve.user_id == user.id, Solve.is_rejected.is_(False))
+        )
+        if event is not None:
+            solved_query = solved_query.filter(Challenge.event_id == event.id)
+        solved_ids = {row.challenge_id for row in solved_query.all()}
         # Solve counts count only solves that still score: a banned
         # player's solves and rejected solves are invisible here. The
         # ban/reject conditions sit INSIDE the joins (not a WHERE
         # filter) so a challenge whose only solves are banned/rejected
         # still shows — with 0 solves — instead of vanishing.
-        rows = (
+        rows_query = (
             db.query(Challenge, func.count(User.id))
             .outerjoin(Solve, (Solve.challenge_id == Challenge.id)
                        & (Solve.is_rejected.is_(False)))
             .outerjoin(User, (User.id == Solve.user_id)
                        & (User.is_banned.is_(False)))
             .filter(Challenge.is_published.is_(True), Challenge.is_deleted.is_(False))
+        )
+        if event is not None:
+            rows_query = rows_query.filter(Challenge.event_id == event.id)
+        rows = (
+            rows_query
             .order_by(Challenge.created_at, Challenge.id)
             .group_by(Challenge.id)
             .all()
@@ -92,25 +104,31 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
         # First blood: earliest solve per challenge, shown on the card (brief 10).
         # Banned players and rejected solves never hold first blood —
         # the earliest solve that still scores takes the badge.
-        earliest = (
+        earliest_query = (
             db.query(Solve.challenge_id, func.min(Solve.solved_at).label("t"))
             .join(User, User.id == Solve.user_id)
+            .join(Challenge, Challenge.id == Solve.challenge_id)
             .filter(User.is_banned.is_(False), Solve.is_rejected.is_(False))
-            .group_by(Solve.challenge_id)
-            .subquery()
         )
-        first_bloods = dict(
+        if event is not None:
+            earliest_query = earliest_query.filter(Challenge.event_id == event.id)
+        earliest = earliest_query.group_by(Solve.challenge_id).subquery()
+        first_bloods_query = (
             db.query(Solve.challenge_id, User.username)
             .join(User, User.id == Solve.user_id)
+            .join(Challenge, Challenge.id == Solve.challenge_id)
             .join(earliest, (earliest.c.challenge_id == Solve.challenge_id)
                    & (earliest.c.t == Solve.solved_at))
             .filter(User.is_banned.is_(False), Solve.is_rejected.is_(False))
-            .all()
         )
+        if event is not None:
+            first_bloods_query = first_bloods_query.filter(Challenge.event_id == event.id)
+        first_bloods = dict(first_bloods_query.all())
     return templates.TemplateResponse(
         request=request, name="challenges/board.html",
         context={"groups": groups, "first_bloods": first_bloods,
-                 "cfg": cfg, "solved_ids": solved_ids, "show_cards": show_cards})
+                 "cfg": cfg, "solved_ids": solved_ids, "show_cards": show_cards,
+                 "active_event": event, "announcing_soon": soon})
 
 
 @router.get("/{challenge_id}")

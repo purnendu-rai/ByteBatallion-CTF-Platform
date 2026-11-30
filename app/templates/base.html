@@ -32,6 +32,7 @@
             <a href="/teams" class="{{ 'active' if cur_path.startswith('/teams') }}">Teams</a>
           {% endif %}
           <a href="/scoreboard" class="{{ 'active' if cur_path.startswith('/scoreboard') }}">Scoreboard</a>
+          <a href="/events" class="{{ 'active' if cur_path.startswith('/events') }}">Events</a>
           <a href="/notifications" class="{{ 'active' if cur_path.startswith('/notifications') }}">Notifications <span class="notif-dot" id="notif-dot" hidden></span></a>
           {% if request.state.user.role == "admin" %}
             <a href="/admin" class="nav-admin-badge {{ 'active' if cur_path.startswith('/admin') }}">Admin</a>

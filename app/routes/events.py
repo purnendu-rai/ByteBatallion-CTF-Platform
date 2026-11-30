@@ -1,0 +1,101 @@
+"""Public event archive views.
+
+Archived CTF weeks stay viewable forever: challenges, solves,
+submissions and the final leaderboard are read from the original rows,
+filtered by the event that owns each challenge. Nothing is copied or
+deleted when an event is archived.
+"""
+
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Challenge, Event, Solve, Submission, User, active_event
+from app.routes.scoreboard import ranked_players
+from app.security import require_user
+
+router = APIRouter(prefix="/events", tags=["events"])
+from app.timeutil import format_ist
+templates = Jinja2Templates(directory=str(Path(__file__).resolve().parents[1] / "templates"))
+templates.env.filters["ist"] = format_ist
+
+
+def _event_counts(db: Session, event_id: int) -> dict:
+    return {
+        "challenges": db.query(func.count()).select_from(Challenge)
+        .filter(Challenge.event_id == event_id, Challenge.is_deleted.is_(False)).scalar() or 0,
+        "solves": db.query(func.count()).select_from(Solve)
+        .join(Challenge, Challenge.id == Solve.challenge_id)
+        .filter(Challenge.event_id == event_id, Solve.is_rejected.is_(False)).scalar() or 0,
+        "submissions": db.query(func.count()).select_from(Submission)
+        .join(Challenge, Challenge.id == Submission.challenge_id)
+        .filter(Challenge.event_id == event_id).scalar() or 0,
+    }
+
+
+@router.get("")
+def events_list(
+    request: Request,
+    user=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    events = db.query(Event).order_by(Event.id.desc()).all()
+    rows = [{"event": event, **_event_counts(db, event.id)} for event in events]
+    return templates.TemplateResponse(
+        request=request,
+        name="events/list.html",
+        context={"rows": rows, "active_event": active_event(db)},
+    )
+
+
+@router.get("/{event_id}")
+def event_detail(
+    event_id: int,
+    request: Request,
+    user=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404)
+    if event.status == "draft" and user.role != "admin":
+        raise HTTPException(status_code=404)
+
+    challenge_rows = (
+        db.query(Challenge, func.count(User.id))
+        .outerjoin(Solve, (Solve.challenge_id == Challenge.id) & (Solve.is_rejected.is_(False)))
+        .outerjoin(User, (User.id == Solve.user_id) & (User.is_banned.is_(False)))
+        .filter(Challenge.event_id == event.id, Challenge.is_deleted.is_(False))
+        .order_by(Challenge.created_at, Challenge.id)
+        .group_by(Challenge.id)
+        .all()
+    )
+    challenges = [
+        {"challenge": challenge, "solves": solve_count}
+        for challenge, solve_count in challenge_rows
+        if challenge.is_published or user.role == "admin"
+    ]
+    recent_solves = (
+        db.query(Solve, User.username, Challenge.title)
+        .join(User, User.id == Solve.user_id)
+        .join(Challenge, Challenge.id == Solve.challenge_id)
+        .filter(Challenge.event_id == event.id, Solve.is_rejected.is_(False), User.is_banned.is_(False))
+        .order_by(Solve.solved_at.desc())
+        .limit(25)
+        .all()
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="events/detail.html",
+        context={
+            "event": event,
+            "counts": _event_counts(db, event.id),
+            "challenges": challenges,
+            "leaderboard": ranked_players(db, event_id=event.id),
+            "recent_solves": recent_solves,
+        },
+    )

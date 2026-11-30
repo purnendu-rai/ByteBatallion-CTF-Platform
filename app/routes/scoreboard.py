@@ -19,12 +19,16 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import (
     Challenge,
+    Event,
     HintUnlock,
     Solve,
     Submission,
     Team,
     TeamMembership,
     User,
+    active_event,
+    announcing_soon,
+    events_exist,
     get_config,
 )
 from app.security import require_user
@@ -37,48 +41,88 @@ templates.env.filters["ist"] = format_ist
 _DT_MAX = datetime.datetime.max  # naive; only used as an ordering sentinel
 
 
-def _hint_charges_for_users(db: Session) -> dict[int, int]:
+def _hint_charges_for_users(db: Session, event_id: int | None = None) -> dict[int, int]:
     """Per-user sum of paid-hint charges (Phase 6)."""
-    return dict(
+    query = (
         db.query(HintUnlock.user_id, func.sum(HintUnlock.points_charged))
-        .group_by(HintUnlock.user_id)
-        .all()
+        .join(Challenge, Challenge.id == HintUnlock.challenge_id)
+    )
+    if event_id is not None:
+        query = query.filter(Challenge.event_id == event_id)
+    return dict(query.group_by(HintUnlock.user_id).all())
+
+
+def _event_solves_subquery(db: Session, event_id: int):
+    return (
+        db.query(
+            Solve.user_id.label("user_id"),
+            Solve.challenge_id.label("challenge_id"),
+            Solve.points_awarded.label("points_awarded"),
+            Solve.solved_at.label("solved_at"),
+        )
+        .join(Challenge, Challenge.id == Solve.challenge_id)
+        .filter(Challenge.event_id == event_id, Solve.is_rejected.is_(False))
+        .subquery()
     )
 
 
-def ranked_players(db: Session):
+def ranked_players(db: Session, event_id: int | None = None):
     """All players ranked: points DESC, then earliest last-solve ASC.
 
     Points are solve points MINUS the player's paid-hint charges (never
     negative, because each charge was capped at unlock time). Shared by
-    the scoreboard page and the admin CSV export (Phase 5)."""
+    the scoreboard page and the admin CSV export (Phase 5). When
+    `event_id` is set, only that event's solves/charges count, so a new
+    event starts with a fresh leaderboard while archives stay intact."""
     charges_sq = (
         db.query(
             HintUnlock.user_id.label("uid"),
             func.sum(HintUnlock.points_charged).label("charged"),
         )
-        .group_by(HintUnlock.user_id)
-        .subquery()
+        .join(Challenge, Challenge.id == HintUnlock.challenge_id)
     )
+    if event_id is not None:
+        charges_sq = charges_sq.filter(Challenge.event_id == event_id)
+    charges_sq = charges_sq.group_by(HintUnlock.user_id).subquery()
+    if event_id is None:
+        points_col = (
+            func.coalesce(func.sum(Solve.points_awarded), 0)
+            - func.coalesce(charges_sq.c.charged, 0)
+        ).label("points")
+        last_solve_col = func.max(Solve.solved_at).label("last_solve")
+        return (
+            db.query(
+                User.id,
+                User.username,
+                User.email,
+                points_col,
+                func.count(Solve.challenge_id).label("solve_count"),
+                last_solve_col,
+            )
+            .outerjoin(Solve, (Solve.user_id == User.id)
+                       & (Solve.is_rejected.is_(False)))
+            .outerjoin(charges_sq, charges_sq.c.uid == User.id)
+            .filter(User.role == "player", User.is_banned.is_(False))
+            .group_by(User.id)
+            .order_by(points_col.desc(), last_solve_col.asc())
+            .all()
+        )
+    solves_sq = _event_solves_subquery(db, event_id)
     points_col = (
-        func.coalesce(func.sum(Solve.points_awarded), 0)
+        func.coalesce(func.sum(solves_sq.c.points_awarded), 0)
         - func.coalesce(charges_sq.c.charged, 0)
     ).label("points")
-    last_solve_col = func.max(Solve.solved_at).label("last_solve")
+    last_solve_col = func.max(solves_sq.c.solved_at).label("last_solve")
     return (
         db.query(
             User.id,
             User.username,
             User.email,
             points_col,
-            func.count(Solve.challenge_id).label("solve_count"),
+            func.count(solves_sq.c.challenge_id).label("solve_count"),
             last_solve_col,
         )
-        # The rejected condition sits INSIDE the join (not a WHERE
-        # filter) so a player whose only solves were rejected still
-        # ranks — with 0 points — instead of vanishing.
-        .outerjoin(Solve, (Solve.user_id == User.id)
-                   & (Solve.is_rejected.is_(False)))
+        .outerjoin(solves_sq, solves_sq.c.user_id == User.id)
         .outerjoin(charges_sq, charges_sq.c.uid == User.id)
         .filter(User.role == "player", User.is_banned.is_(False))
         .group_by(User.id)
@@ -87,7 +131,7 @@ def ranked_players(db: Session):
     )
 
 
-def ranked_teams(db: Session) -> list[dict]:
+def ranked_teams(db: Session, event_id: int | None = None) -> list[dict]:
     """Team scoreboard rows (Phase 6, `teams_mode` ON).
 
     CTFd-style team scoring: a challenge solved by ANY member of the
@@ -102,7 +146,7 @@ def ranked_teams(db: Session) -> list[dict]:
 
     # One row per (team, challenge): the team's first solve of it — and
     # the challenge's point value joined in for the team sum.
-    first_solves = (
+    first_solves_query = (
         db.query(
             TeamMembership.team_id.label("tid"),
             Challenge.points.label("pts"),
@@ -112,6 +156,11 @@ def ranked_teams(db: Session) -> list[dict]:
         .join(User, User.id == TeamMembership.user_id)
         .join(Challenge, Challenge.id == Solve.challenge_id)
         .filter(User.is_banned.is_(False), Solve.is_rejected.is_(False))
+    )
+    if event_id is not None:
+        first_solves_query = first_solves_query.filter(Challenge.event_id == event_id)
+    first_solves = (
+        first_solves_query
         .group_by(TeamMembership.team_id, Solve.challenge_id, Challenge.points)
         .subquery()
     )
@@ -138,7 +187,7 @@ def ranked_teams(db: Session) -> list[dict]:
     )
 
     team_charges: dict[int, int] = {}
-    charges = _hint_charges_for_users(db)
+    charges = _hint_charges_for_users(db, event_id=event_id)
     if charges:
         for team_id, user_id in (
             db.query(TeamMembership.team_id, TeamMembership.user_id)
@@ -163,21 +212,25 @@ def ranked_teams(db: Session) -> list[dict]:
     return rows
 
 
-def player_points(db: Session, user_id: int) -> int:
+def player_points(db: Session, user_id: int, event_id: int | None = None) -> int:
     """Solve points minus paid-hint charges for one player.
 
-    Rejected solves score nothing."""
-    points = (
+    Rejected solves score nothing. With `event_id`, only that event's
+    solves/charges count."""
+    points_query = (
         db.query(func.coalesce(func.sum(Solve.points_awarded), 0))
+        .join(Challenge, Challenge.id == Solve.challenge_id)
         .filter(Solve.user_id == user_id, Solve.is_rejected.is_(False))
-        .scalar()
     )
-    charged = (
+    charged_query = (
         db.query(func.coalesce(func.sum(HintUnlock.points_charged), 0))
+        .join(Challenge, Challenge.id == HintUnlock.challenge_id)
         .filter(HintUnlock.user_id == user_id)
-        .scalar()
     )
-    return int(points) - int(charged)
+    if event_id is not None:
+        points_query = points_query.filter(Challenge.event_id == event_id)
+        charged_query = charged_query.filter(Challenge.event_id == event_id)
+    return int(points_query.scalar()) - int(charged_query.scalar())
 
 
 def player_team(db: Session, user_id: int) -> Team | None:
@@ -201,19 +254,27 @@ def profile(
 ):
     """Own profile: username, solves, points (net of hint charges), rank,
     team (when teams_mode is enabled), visual circular graph data, and solves log."""
-    points = player_points(db, user.id)
+    event = active_event(db)
+    # Once the event system exists, profile points/rank follow the live
+    # event; with no live event they reset to 0 while the solves log below
+    # still preserves the player's full history.
+    profile_event_id = event.id if event is not None else (-1 if events_exist(db) else None)
+    points = player_points(db, user.id, event_id=profile_event_id)
     # A rejected solve is not a solve anywhere — not in the count,
     # the log, the category graph, or the rank.
-    solve_count = (
+    solve_count_query = (
         db.query(func.count()).select_from(Solve)
-        .filter(Solve.user_id == user.id, Solve.is_rejected.is_(False)).scalar()
-        or 0
+        .join(Challenge, Challenge.id == Solve.challenge_id)
+        .filter(Solve.user_id == user.id, Solve.is_rejected.is_(False))
     )
+    if profile_event_id is not None:
+        solve_count_query = solve_count_query.filter(Challenge.event_id == profile_event_id)
+    solve_count = solve_count_query.scalar() or 0
 
     rank = None
     # Only players are ranked: admin/author solves never appear on the leaderboard
     if user.role == "player" and solve_count > 0:
-        ids_in_order = [row.id for row in ranked_players(db)]
+        ids_in_order = [row.id for row in ranked_players(db, event_id=profile_event_id)]
         if user.id in ids_in_order:
             rank = ids_in_order.index(user.id) + 1
 
@@ -322,6 +383,7 @@ def profile(
 def scoreboard(
     request: Request,
     view: str = "",
+    event: int | None = None,
     user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
@@ -334,12 +396,15 @@ def scoreboard(
     """
     visible = get_config(db, "scoreboard_visible", "true") == "true"
     is_admin = user.role == "admin"
-    can_view = visible or is_admin
+    selected_event = db.get(Event, event) if event is not None else active_event(db)
+    soon = announcing_soon(db) and event is None
+    can_view = (visible or is_admin) and not soon
     teams_mode = get_config(db, "teams_mode", "false") == "true"
 
     show_teams = can_view and teams_mode and view != "players"
-    team_rows = ranked_teams(db) if show_teams else []
-    player_rows = [] if show_teams else (ranked_players(db) if can_view else [])
+    event_id = selected_event.id if selected_event is not None else None
+    team_rows = ranked_teams(db, event_id=event_id) if show_teams else []
+    player_rows = [] if show_teams else (ranked_players(db, event_id=event_id) if can_view else [])
     return templates.TemplateResponse(
         request=request,
         name="scoreboard.html",
@@ -351,6 +416,8 @@ def scoreboard(
             "view": "teams" if show_teams else "players",
             "can_view": can_view,
             "visible": visible,
+            "announcing_soon": soon,
+            "selected_event": selected_event,
         },
     )
 
@@ -364,7 +431,7 @@ def _epoch_ms(dt: datetime.datetime) -> int:
     return int(dt.timestamp() * 1000)
 
 
-def score_progression(db: Session, limit: int = 10, mode: str = "players") -> dict:
+def score_progression(db: Session, limit: int = 10, mode: str = "players", event_id: int | None = None) -> dict:
     """Build the top-N players' or teams' score-over-time series for the live graph.
 
     For each entity in the current top `limit` (by current points) we emit
@@ -373,17 +440,22 @@ def score_progression(db: Session, limit: int = 10, mode: str = "players") -> di
     now_ms = _epoch_ms(datetime.datetime.now(datetime.timezone.utc))
 
     if mode == "teams":
-        ranked = ranked_teams(db)
+        ranked = ranked_teams(db, event_id=event_id)
         top = ranked[:limit]
         series = []
         for row in top:
             team = row["team"]
-            first_solves = (
+            first_solves_query = (
                 db.query(Challenge.points, func.min(Solve.solved_at).label("first_solved_at"))
                 .join(Solve, Solve.challenge_id == Challenge.id)
                 .join(TeamMembership, TeamMembership.user_id == Solve.user_id)
                 .join(User, User.id == Solve.user_id)
                 .filter(TeamMembership.team_id == team.id, User.is_banned.is_(False))
+            )
+            if event_id is not None:
+                first_solves_query = first_solves_query.filter(Challenge.event_id == event_id)
+            first_solves = (
+                first_solves_query
                 .group_by(Challenge.id, Challenge.points)
                 .order_by(func.min(Solve.solved_at).asc())
                 .all()
@@ -402,17 +474,19 @@ def score_progression(db: Session, limit: int = 10, mode: str = "players") -> di
             })
         return {"now": now_ms, "series": series}
 
-    ranked = ranked_players(db)
+    ranked = ranked_players(db, event_id=event_id)
     top = ranked[:limit]
 
     series = []
     for row in top:
-        solves = (
+        solves_query = (
             db.query(Solve.solved_at, Solve.points_awarded)
+            .join(Challenge, Challenge.id == Solve.challenge_id)
             .filter(Solve.user_id == row.id)
-            .order_by(Solve.solved_at.asc())
-            .all()
         )
+        if event_id is not None:
+            solves_query = solves_query.filter(Challenge.event_id == event_id)
+        solves = solves_query.order_by(Solve.solved_at.asc()).all()
         points = []
         cumulative = 0
         for solved_at, awarded in solves:
@@ -435,6 +509,7 @@ def score_progression(db: Session, limit: int = 10, mode: str = "players") -> di
 def score_progression_json(
     request: Request,
     mode: str = "players",
+    event: int | None = None,
     user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
@@ -443,4 +518,8 @@ def score_progression_json(
     if not visible and user.role != "admin":
         return JSONResponse({"now": _epoch_ms(datetime.datetime.now(datetime.timezone.utc)),
                              "series": []})
-    return JSONResponse(score_progression(db, limit=10, mode=mode))
+    selected = db.get(Event, event) if event is not None else active_event(db)
+    if announcing_soon(db) and event is None:
+        return JSONResponse({"now": _epoch_ms(datetime.datetime.now(datetime.timezone.utc)),
+                             "series": []})
+    return JSONResponse(score_progression(db, limit=10, mode=mode, event_id=selected.id if selected else None))

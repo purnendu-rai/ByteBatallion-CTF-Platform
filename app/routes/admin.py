@@ -36,6 +36,7 @@ from app.models import (
     Announcement,
     Challenge,
     CheatLog,
+    Event,
     HintUnlock,
     Instance,
     Page,
@@ -45,7 +46,9 @@ from app.models import (
     TeamMembership,
     User,
     UserSession,
+    active_event,
     ctf_state,
+    default_challenge_event_id,
     normalized_hints,
     set_config,
     utc_now,
@@ -121,6 +124,118 @@ def dashboard(
         request=request, name="admin/dashboard.html",
         context={"stats": stats, "days": day_counts, "recent": recent},
     )
+
+
+# --- events / CTF-week archive -------------------------------------------------
+
+def _event_slug(name: str, db: Session) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-") or "event"
+    slug = base[:80]
+    suffix = 2
+    while db.query(Event).filter(Event.slug == slug).first() is not None:
+        slug = f"{base[:70]}-{suffix}"
+        suffix += 1
+    return slug
+
+
+@router.get("/events")
+def events_page(
+    request: Request,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    events = db.query(Event).order_by(Event.id.desc()).all()
+    rows = []
+    for event in events:
+        rows.append({
+            "event": event,
+            "challenges": db.query(func.count()).select_from(Challenge).filter(Challenge.event_id == event.id).scalar() or 0,
+            "solves": db.query(func.count()).select_from(Solve).join(Challenge, Challenge.id == Solve.challenge_id).filter(Challenge.event_id == event.id).scalar() or 0,
+            "submissions": db.query(func.count()).select_from(Submission).join(Challenge, Challenge.id == Submission.challenge_id).filter(Challenge.event_id == event.id).scalar() or 0,
+        })
+    legacy_challenges = db.query(func.count()).select_from(Challenge).filter(Challenge.event_id.is_(None)).scalar() or 0
+    return templates.TemplateResponse(
+        request=request, name="admin/events.html",
+        context={"rows": rows, "legacy_challenges": legacy_challenges,
+                 "active_event": active_event(db), "msg": request.query_params.get("msg", "")},
+    )
+
+
+@router.post("/events/create")
+def events_create(
+    name: str = Form(""),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    clean = name.strip()[:200] or "CTF Week"
+    event = Event(name=clean, slug=_event_slug(clean, db), status="draft")
+    db.add(event)
+    db.commit()
+    return RedirectResponse("/admin/events?msg=Event created as draft.", status_code=303)
+
+
+@router.post("/events/archive-current")
+def events_archive_current(
+    name: str = Form("Event 1"),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    """Archive legacy/current data as Event 1 and switch to announcing soon.
+
+    This only assigns NULL-event challenges to the archive event and clears
+    the active event. Solves/submissions/files are not deleted or rewritten.
+    """
+    clean = name.strip()[:200] or "Event 1"
+    event = Event(name=clean, slug=_event_slug(clean, db), status="archived", archived_at=utc_now())
+    db.add(event)
+    db.flush()
+    db.query(Challenge).filter(Challenge.event_id.is_(None)).update(
+        {Challenge.event_id: event.id}, synchronize_session=False
+    )
+    db.commit()
+    set_config(db, "active_event_id", "")
+    return RedirectResponse("/admin/events?msg=Current data archived. No event is live now.", status_code=303)
+
+
+@router.post("/events/{event_id}/start")
+def events_start(
+    event_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404)
+    db.query(Event).filter(Event.status == "live").update({Event.status: "archived", Event.archived_at: utc_now()}, synchronize_session=False)
+    event.status = "live"
+    event.starts_at = event.starts_at or utc_now()
+    event.archived_at = None
+    db.commit()
+    set_config(db, "active_event_id", str(event.id))
+    return RedirectResponse("/admin/events?msg=Event is live.", status_code=303)
+
+
+@router.post("/events/{event_id}/archive")
+def events_archive(
+    event_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404)
+    event.status = "archived"
+    event.archived_at = utc_now()
+    event.ends_at = event.ends_at or utc_now()
+    db.commit()
+    current = active_event(db)
+    if current is None or current.id == event.id:
+        set_config(db, "active_event_id", "")
+    return RedirectResponse("/admin/events?msg=Event archived. No event is live now.", status_code=303)
 
 
 # --- challenge CRUD (Phase 2) + bulk import (Phase 5) -------------------------
@@ -320,7 +435,7 @@ async def challenge_create(
             status_code=303,
         )
     # New challenges always start as drafts (brief: visible after publishing).
-    challenge = Challenge(author_id=admin.id, is_published=False, **clean)
+    challenge = Challenge(author_id=admin.id, is_published=False, event_id=default_challenge_event_id(db), **clean)
     db.add(challenge)
     db.commit()
     await save_uploaded_files(challenge.id, files)
@@ -615,6 +730,7 @@ async def import_confirm(
             description=str(entry.get("description", "")),
             points=int(entry.get("points", 100)),
             author_id=admin.id,
+            event_id=default_challenge_event_id(db),
             flag_sha256=flag_hash,
             hints=[],
             is_published=False,  # drafts: the author reviews, then publishes
