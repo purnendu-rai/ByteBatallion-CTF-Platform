@@ -21,7 +21,7 @@
   </form>
   <table class="table">
     <thead>
-      <tr><th></th><th>ID</th><th>Title</th><th>Category</th><th>Points</th><th>Solves</th><th>Status</th><th>Actions</th></tr>
+      <tr><th></th><th>ID</th><th>Title</th><th>Category</th><th>Event</th><th>Wave</th><th>Points</th><th>Solves</th><th>Status</th><th>Actions</th></tr>
     </thead>
     <tbody>
     {% for c in challenges %}
@@ -30,6 +30,8 @@
         <td>{{ c.id }}</td>
         <td><a href="/admin/challenges/{{ c.id }}/edit">{{ c.title }}</a></td>
         <td>{{ c.category }}</td>
+        <td>{{ event_map[c.event_id].name if c.event_id in event_map else "—" }}</td>
+        <td>{{ wave_map[c.wave_id].name if c.wave_id in wave_map else "No wave" }}</td>
         <td>{{ c.points }}</td>
         <td>{{ solve_counts.get(c.id, 0) }}</td>
         <td>
@@ -51,7 +53,7 @@
         </td>
       </tr>
     {% else %}
-      <tr><td colspan="8" class="muted">No challenges yet.</td></tr>
+      <tr><td colspan="10" class="muted">No challenges yet.</td></tr>
     {% endfor %}
     </tbody>
   </table>

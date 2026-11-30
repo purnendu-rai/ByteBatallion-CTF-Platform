@@ -4,7 +4,7 @@
 <section class="admin-section">
   <h1 class="page-title">Events</h1>
   {% if msg %}<div class="banner-ok">{{ msg }}</div>{% endif %}
-  <p class="muted">Archive the current CTF week, prepare the next one as a draft, then start it when ready. Archiving never deletes challenges, solves or submissions.</p>
+  <p class="muted">Create an event with its calendar timing and release waves. A wave can go live at a scheduled IST time or immediately with “Live now”. Released challenges appear under their normal categories; there is no separate Wave section on the player board.</p>
 
   <h2>Archive current data</h2>
   <p class="muted">Legacy challenges without an event: {{ legacy_challenges }}. This assigns them to an archived event and switches the public site to “Announcing Soon”.</p>
@@ -15,42 +15,93 @@
   </form>
 
   <h2>Create next event</h2>
-  <form method="post" action="/admin/events/create" class="inline-form">
+  <form method="post" action="/admin/events/create">
     <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
-    <input type="text" name="name" placeholder="CTF Week 2" maxlength="200" required>
-    <button type="submit">Create draft event</button>
+    <label>Event name
+      <input type="text" name="name" placeholder="CTF Week 2" maxlength="200" required>
+    </label>
+    <label>Start date & time (IST)
+      <input type="datetime-local" name="starts_at">
+    </label>
+    <label>End date & time (IST)
+      <input type="datetime-local" name="ends_at">
+    </label>
+    <label>How many waves?
+      <input type="number" name="wave_count" min="1" max="20" value="1" required>
+    </label>
+    <button type="submit">Create event</button>
   </form>
 
   <h2>All events</h2>
-  <table class="table">
-    <thead><tr><th>Event</th><th>Status</th><th>Challenges</th><th>Solves</th><th>Submissions</th><th>Actions</th></tr></thead>
-    <tbody>
-    {% for row in rows %}
-      <tr>
-        <td><a href="/events/{{ row.event.id }}">{{ row.event.name }}</a></td>
-        <td><span class="badge">{{ row.event.status }}</span>{% if active_event and active_event.id == row.event.id %} <span class="badge badge-ok">live</span>{% endif %}</td>
-        <td>{{ row.challenges }}</td>
-        <td>{{ row.solves }}</td>
-        <td>{{ row.submissions }}</td>
-        <td>
-          {% if row.event.status != "live" %}
-          <form method="post" action="/admin/events/{{ row.event.id }}/start" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
-            <button type="submit">Start</button>
-          </form>
-          {% endif %}
-          {% if row.event.status != "archived" %}
-          <form method="post" action="/admin/events/{{ row.event.id }}/archive" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
-            <button type="submit">Archive</button>
-          </form>
-          {% endif %}
-        </td>
-      </tr>
-    {% else %}
-      <tr><td colspan="6" class="muted">No events yet.</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
+  {% for row in rows %}
+    <div class="cyber-card" style="margin-bottom: 16px">
+      <h3><a href="/events/{{ row.event.id }}">{{ row.event.name }}</a></h3>
+      <p>
+        <span class="badge">{{ row.event.status }}</span>
+        {% if row.live_now %}<span class="badge badge-ok">live now</span>{% endif %}
+        <span class="muted">{{ row.challenges }} challenges · {{ row.solves }} solves · {{ row.submissions }} submissions</span>
+      </p>
+      <p class="muted">
+        {% if row.event.starts_at %}Starts {{ row.event.starts_at | ist("%d %b %Y %H:%M") }} IST{% else %}Start time not set{% endif %}
+        ·
+        {% if row.event.ends_at %}Ends {{ row.event.ends_at | ist("%d %b %Y %H:%M") }} IST{% else %}End time not set{% endif %}
+      </p>
+      <div>
+        {% if not row.live_now and row.event.status != "archived" %}
+        <form method="post" action="/admin/events/{{ row.event.id }}/start" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+          <button type="submit">Start event now</button>
+        </form>
+        {% endif %}
+        {% if row.event.status != "archived" %}
+        <form method="post" action="/admin/events/{{ row.event.id }}/archive" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+          <button type="submit">Archive event</button>
+        </form>
+        <form method="post" action="/admin/events/{{ row.event.id }}/waves/add" class="inline-form">
+          <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+          <button type="submit">Add wave</button>
+        </form>
+        {% endif %}
+      </div>
+
+      <h4>Release waves</h4>
+      <table class="table">
+        <thead><tr><th>Wave</th><th>Challenges</th><th>Status</th><th>Scheduled release (IST)</th><th>Actions</th></tr></thead>
+        <tbody>
+        {% for wrow in row.waves %}
+          <tr>
+            <td>{{ wrow.wave.name }}</td>
+            <td>{{ wrow.challenges }}</td>
+            <td>{% if wrow.released %}<span class="badge badge-ok">live</span>{% elif wrow.wave.scheduled_release_at %}<span class="badge">scheduled</span>{% else %}<span class="badge">pending</span>{% endif %}</td>
+            <td>
+              {% if row.event.status != "archived" %}
+              <form method="post" action="/admin/events/{{ row.event.id }}/waves/{{ wrow.wave.id }}/schedule" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+                <input type="datetime-local" name="scheduled_release_at" value="{{ wrow.wave.scheduled_release_at | ist('%Y-%m-%dT%H:%M') }}">
+                <button type="submit">Save time</button>
+              </form>
+              {% else %}
+                {{ wrow.wave.scheduled_release_at | ist("%d %b %Y %H:%M") }}
+              {% endif %}
+            </td>
+            <td>
+              {% if not wrow.released and row.event.status != "archived" %}
+              <form method="post" action="/admin/events/{{ row.event.id }}/waves/{{ wrow.wave.id }}/release" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ request.state.csrf_token }}">
+                <button type="submit">Live now</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="muted">No waves for this event.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="muted">No events yet.</p>
+  {% endfor %}
 </section>
 {% endblock %}

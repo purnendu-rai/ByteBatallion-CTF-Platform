@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.flag_engine import list_original_files
-from app.models import Challenge, Event, Solve, Submission, User, active_event
+from app.models import Challenge, Event, Solve, Submission, User, active_event, challenge_wave_released, event_is_live_now
 from app.routes.scoreboard import ranked_players
 from app.security import require_user
 from app.storage import get_storage
@@ -46,6 +46,8 @@ def events_list(
     db: Session = Depends(get_db),
 ):
     events = db.query(Event).order_by(Event.id.desc()).all()
+    if user.role != "admin":
+        events = [e for e in events if e.status == "archived" or event_is_live_now(e)]
     rows = [{"event": event, **_event_counts(db, event.id)} for event in events]
     return templates.TemplateResponse(
         request=request,
@@ -64,7 +66,7 @@ def event_detail(
     event = db.get(Event, event_id)
     if event is None:
         raise HTTPException(status_code=404)
-    if event.status == "draft" and user.role != "admin":
+    if event.status in ("draft", "scheduled") and not event_is_live_now(event) and user.role != "admin":
         raise HTTPException(status_code=404)
 
     challenge_rows = (
@@ -79,7 +81,8 @@ def event_detail(
     challenges = [
         {"challenge": challenge, "solves": solve_count}
         for challenge, solve_count in challenge_rows
-        if challenge.is_published or user.role == "admin"
+        if (challenge.is_published or user.role == "admin")
+        and (event.status == "archived" or user.role == "admin" or challenge_wave_released(db, challenge))
     ]
     recent_solves = (
         db.query(Solve, User.username, Challenge.title)
@@ -107,7 +110,7 @@ def _get_event_challenge(db: Session, event_id: int, challenge_id: int, user) ->
     event = db.get(Event, event_id)
     if event is None:
         raise HTTPException(status_code=404)
-    if event.status == "draft" and user.role != "admin":
+    if event.status in ("draft", "scheduled") and not event_is_live_now(event) and user.role != "admin":
         raise HTTPException(status_code=404)
     challenge = db.get(Challenge, challenge_id)
     if (
@@ -115,6 +118,7 @@ def _get_event_challenge(db: Session, event_id: int, challenge_id: int, user) ->
         or challenge.is_deleted
         or challenge.event_id != event.id
         or (not challenge.is_published and user.role != "admin")
+        or (event.status != "archived" and user.role != "admin" and not challenge_wave_released(db, challenge))
     ):
         raise HTTPException(status_code=404)
     return event, challenge

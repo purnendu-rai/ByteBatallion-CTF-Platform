@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.flag_engine import sha256_hex
-from app.models import Challenge, Solve, Submission, active_event, ctf_state, events_exist
+from app.models import Challenge, Solve, Submission, active_event, challenge_wave_released, ctf_state, events_exist
 from app.security import require_user, submission_rate_limiter, verify_csrf
 
 router = APIRouter(prefix="/submit", tags=["submit"])
@@ -60,7 +60,7 @@ def submit_flag(
     # Legacy installs with no events keep the old behaviour.
     if events_exist(db):
         event = active_event(db)
-        if event is None or challenge.event_id != event.id:
+        if event is None or challenge.event_id != event.id or not challenge_wave_released(db, challenge):
             return RedirectResponse(f"{detail_url}?result=ended", status_code=303)
 
     submitted = flag.strip()

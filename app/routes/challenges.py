@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -27,8 +27,11 @@ from app.models import (
     User,
     active_event,
     announcing_soon,
+    challenge_wave_released,
     ctf_state,
+    event_is_live_now,
     events_exist,
+    released_wave_ids,
     normalized_hints,
 )
 from app.security import login_redirect, require_user, verify_csrf
@@ -90,6 +93,12 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
         )
         if has_events:
             rows_query = rows_query.filter(Challenge.event_id == event.id)
+            rows_query = rows_query.filter(
+                or_(
+                    Challenge.wave_id.is_(None),
+                    Challenge.wave_id.in_(released_wave_ids(db, event.id)),
+                )
+            )
         rows = (
             rows_query
             .order_by(Challenge.created_at, Challenge.id)
@@ -150,11 +159,15 @@ def _live_challenge_redirect(db: Session, challenge: Challenge, user) -> Redirec
         return None
     event = active_event(db)
     if event is not None and challenge.event_id == event.id:
-        return None
+        if challenge_wave_released(db, challenge) or user.role == "admin":
+            return None
+        raise HTTPException(status_code=404)
     if challenge.event_id is not None:
         owner = db.get(Event, challenge.event_id)
-        if owner is not None and owner.status == "draft" and user.role == "admin":
-            return None
+        if owner is not None and owner.status in ("draft", "scheduled") and not event_is_live_now(owner):
+            if user.role == "admin":
+                return None
+            raise HTTPException(status_code=404)
         if owner is not None:
             return RedirectResponse(
                 f"/events/{owner.id}/challenges/{challenge.id}", status_code=303

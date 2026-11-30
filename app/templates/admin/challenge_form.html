@@ -29,6 +29,30 @@
       <input type="number" name="points" min="0" max="100000" value="{{ form.points or '100' }}">
     </label>
 
+    <label>Event
+      <select name="event_id">
+        <option value="">Default event</option>
+        {% for event in events %}
+          <option value="{{ event.id }}" {{ 'selected' if form.event_id == event.id|string else '' }}>{{ event.name }} ({{ event.status }})</option>
+        {% endfor %}
+      </select>
+      <span class="hint-text">The challenge belongs to this event. Archived events are not selectable.</span>
+    </label>
+
+    <label>Release wave
+      <select name="wave_id">
+        <option value="">No wave — live with the event</option>
+        {% for event in events %}
+          <optgroup label="{{ event.name }}">
+          {% for wave in waves if wave.event_id == event.id %}
+            <option value="{{ wave.id }}" {{ 'selected' if form.wave_id == wave.id|string else '' }}>{{ wave.name }}{% if wave.released_at %} (live){% elif wave.scheduled_release_at %} (scheduled {{ wave.scheduled_release_at | ist("%d %b %H:%M") }} IST){% else %} (pending){% endif %}</option>
+          {% endfor %}
+          </optgroup>
+        {% endfor %}
+      </select>
+      <span class="hint-text">Wave challenges stay hidden until that wave is released by time or the Live now button. When released, they appear in their category above.</span>
+    </label>
+
     <label>Attempts allowed
       <select name="max_attempts">
         <option value="" {{ 'selected' if not form.max_attempts else '' }}>Unlimited</option>

@@ -97,12 +97,33 @@ class Event(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     slug: Mapped[str] = mapped_column(String(80), unique=True, index=True)
-    # draft | live | archived
+    # draft | scheduled | live | archived
     status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EventWave(Base):
+    """One release wave inside an event.
+
+    Challenges assigned to a wave stay hidden from the live board until
+    the wave is released, either by the admin's "Live now" button
+    (`released_at`) or automatically when `scheduled_release_at` passes.
+    Released challenges still appear under their normal category on the
+    board — waves are an admin release control, not a board section.
+    """
+
+    __tablename__ = "event_waves"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id"), index=True)
+    number: Mapped[int] = mapped_column(Integer, default=1)
+    name: Mapped[str] = mapped_column(String(80), default="Wave 1")
+    scheduled_release_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class Challenge(Base):
@@ -120,6 +141,11 @@ class Challenge(Base):
     # to Event 1 without deleting or rewriting solves/submissions.
     event_id: Mapped[int | None] = mapped_column(
         ForeignKey("events.id"), nullable=True, index=True
+    )
+    # Release wave inside the event. NULL means the challenge is not in a
+    # wave and appears as soon as its event is live and it is published.
+    wave_id: Mapped[int | None] = mapped_column(
+        ForeignKey("event_waves.id"), nullable=True, index=True
     )
     # e.g. `BB{web_sqli_{RAND:12}}` — validated in Phase 3 (flag engine).
     flag_template: Mapped[str] = mapped_column(String(255), default="")
@@ -321,19 +347,77 @@ def events_exist(db: Session) -> bool:
     return db.query(Event.id).first() is not None
 
 
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def event_is_live_now(event: Event | None, now: datetime | None = None) -> bool:
+    """Whether an event is effectively live at `now`.
+
+    A manually started event is live until archived or its end time
+    passes. A scheduled event becomes live automatically at its start
+    time and stops being live at its end time.
+    """
+    if event is None or event.status == "archived":
+        return False
+    now = now or datetime.now(timezone.utc)
+    starts = _aware(event.starts_at)
+    ends = _aware(event.ends_at)
+    if ends is not None and now >= ends:
+        return False
+    if event.status == "live":
+        return True
+    if event.status == "scheduled" and starts is not None and now >= starts:
+        return True
+    return False
+
+
 def active_event(db: Session) -> Event | None:
     """The currently live event, if the event system has been started."""
     raw = get_config(db, "active_event_id", "")
     if raw.isdigit():
         event = db.get(Event, int(raw))
-        if event is not None and event.status == "live":
+        if event_is_live_now(event):
             return event
-    return (
+    candidates = (
         db.query(Event)
-        .filter(Event.status == "live")
+        .filter(Event.status.in_(["live", "scheduled"]))
         .order_by(Event.id.desc())
-        .first()
+        .all()
     )
+    for event in candidates:
+        if event_is_live_now(event):
+            return event
+    return None
+
+
+def wave_is_released(wave: EventWave | None, now: datetime | None = None) -> bool:
+    """A wave is released manually or when its scheduled time arrives."""
+    if wave is None:
+        return True
+    if wave.released_at is not None:
+        return True
+    scheduled = _aware(wave.scheduled_release_at)
+    return scheduled is not None and scheduled <= (now or datetime.now(timezone.utc))
+
+
+def released_wave_ids(db: Session, event_id: int) -> list[int]:
+    return [
+        wave.id
+        for wave in db.query(EventWave).filter(EventWave.event_id == event_id).all()
+        if wave_is_released(wave)
+    ]
+
+
+def challenge_wave_released(db: Session, challenge: Challenge) -> bool:
+    if challenge.wave_id is None:
+        return True
+    wave = db.get(EventWave, challenge.wave_id)
+    return wave is not None and wave.event_id == challenge.event_id and wave_is_released(wave)
 
 
 def announcing_soon(db: Session) -> bool:
@@ -357,7 +441,7 @@ def default_challenge_event_id(db: Session) -> int | None:
         return event.id
     draft = (
         db.query(Event)
-        .filter(Event.status == "draft")
+        .filter(Event.status.in_(["draft", "scheduled"]))
         .order_by(Event.id.desc())
         .first()
     )

@@ -114,6 +114,8 @@ def _add_missing_columns() -> None:
             # Event/season system: existing rows stay NULL until the
             # admin archives them into Event 1.
             "event_id": "INTEGER",
+            # Release waves: NULL means no wave gate.
+            "wave_id": "INTEGER",
         },
         # NOT NULL DEFAULT 0 so pre-existing solves read as False —
         # a plain nullable BOOLEAN would leave them NULL, and

@@ -1,6 +1,7 @@
 """Event archive tests: archived CTF weeks stay viewable, new events start fresh."""
 
 import re
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from app.models import (
     Challenge,
     ConfigEntry,
     Event,
+    EventWave,
     HintUnlock,
     Solve,
     Submission,
@@ -34,6 +36,7 @@ def _isolate():
         db.query(Submission).delete()
         db.query(HintUnlock).delete()
         db.query(Challenge).delete()
+        db.query(EventWave).delete()
         db.query(Event).delete()
         db.query(ConfigEntry).delete()
         db.query(User).delete()
@@ -47,6 +50,7 @@ def _isolate():
         db.query(Submission).delete()
         db.query(HintUnlock).delete()
         db.query(Challenge).delete()
+        db.query(EventWave).delete()
         db.query(Event).delete()
         db.query(ConfigEntry).delete()
         db.query(User).delete()
@@ -85,14 +89,15 @@ def make_user(db, username: str, role: str = "player") -> User:
     return user
 
 
-def make_challenge(db, author, *, title: str, flag: str, points: int, event_id=None) -> Challenge:
+def make_challenge(db, author, *, title: str, flag: str, points: int, event_id=None, wave_id=None, category: str = "web") -> Challenge:
     challenge = Challenge(
         title=title,
-        category="web",
+        category=category,
         description="Test challenge.",
         points=points,
         author_id=author.id,
         event_id=event_id,
+        wave_id=wave_id,
         flag_template="",
         flag_sha256=sha256_hex(flag),
         hints=[],
@@ -240,3 +245,73 @@ def test_new_event_starts_with_fresh_leaderboard():
     assert submit(player, new_id, NEW_FLAG).headers["location"].endswith("result=correct")
     assert scoreboard_row(player, "freshplayer") == (50, 1)
     assert scoreboard_row(player, "freshplayer", f"/events/{event1_id}") == (100, 1)
+
+
+def test_event_timing_waves_schedule_and_manual_release():
+    db = SessionLocal()
+    try:
+        make_user(db, "waveadmin", role="admin")
+        make_user(db, "waveplayer")
+    finally:
+        db.close()
+
+    admin_client = TestClient(app)
+    login(admin_client, "waveadmin")
+    now_ist = datetime.now(timezone.utc).astimezone()
+    start = (now_ist - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+    end = (now_ist + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+    r = admin_client.post(
+        "/admin/events/create",
+        data={
+            "csrf_token": get_csrf(admin_client, "/admin/events"),
+            "name": "Wave Event",
+            "starts_at": start,
+            "ends_at": end,
+            "wave_count": "2",
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+
+    db = SessionLocal()
+    try:
+        event = db.query(Event).filter(Event.name == "Wave Event").one()
+        waves = db.query(EventWave).filter(EventWave.event_id == event.id).order_by(EventWave.number).all()
+        assert event.status == "scheduled"
+        assert event.starts_at is not None and event.ends_at is not None
+        assert [w.name for w in waves] == ["Wave 1", "Wave 2"]
+        admin = db.query(User).filter(User.username == "waveadmin").one()
+        waves[0].scheduled_release_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+        first = make_challenge(db, admin, title="First Wave Web", flag=OLD_FLAG, points=100, event_id=event.id, wave_id=waves[0].id, category="web")
+        second = make_challenge(db, admin, title="Second Wave Crypto", flag=NEW_FLAG, points=50, event_id=event.id, wave_id=waves[1].id, category="crypto")
+        event_id, first_id, second_id, second_wave_id = event.id, first.id, second.id, waves[1].id
+    finally:
+        db.close()
+
+    player = TestClient(app)
+    login(player, "waveplayer")
+    board = player.get("/challenges").text
+    assert "First Wave Web" in board
+    assert "Second Wave Crypto" not in board
+    assert "Wave 2" not in board
+
+    blocked = submit(player, second_id, NEW_FLAG, csrf_path="/challenges")
+    assert blocked.headers["location"].endswith("result=ended")
+    db = SessionLocal()
+    try:
+        assert db.query(Submission).count() == 0
+        assert db.query(Solve).count() == 0
+    finally:
+        db.close()
+
+    admin_client.post(
+        f"/admin/events/{event_id}/waves/{second_wave_id}/release",
+        data={"csrf_token": get_csrf(admin_client, "/admin/events")},
+        follow_redirects=False,
+    )
+    board = player.get("/challenges").text
+    assert "First Wave Web" in board
+    assert "Second Wave Crypto" in board
+    assert "crypto" in board
+    assert submit(player, second_id, NEW_FLAG).headers["location"].endswith("result=correct")

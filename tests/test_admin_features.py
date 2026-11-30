@@ -465,7 +465,7 @@ def test_migration_tolerates_hrana_style_duplicate_error(monkeypatch):
     )
     monkeypatch.setattr(dbmod, "engine", fake)
     dbmod._add_missing_columns()  # must not raise
-    assert fake.conn.calls == 5  # all five ALTERs still attempted (v3.5 adds users.is_verified; events add challenges.event_id)
+    assert fake.conn.calls == 6  # all six ALTERs still attempted (v3.5 adds users.is_verified; events add challenges.event_id; waves add challenges.wave_id)
 
 
 def test_migration_reraises_non_duplicate_errors(monkeypatch):

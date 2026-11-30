@@ -37,6 +37,7 @@ from app.models import (
     Challenge,
     CheatLog,
     Event,
+    EventWave,
     HintUnlock,
     Instance,
     Page,
@@ -49,6 +50,8 @@ from app.models import (
     active_event,
     ctf_state,
     default_challenge_event_id,
+    event_is_live_now,
+    wave_is_released,
     normalized_hints,
     set_config,
     utc_now,
@@ -138,6 +141,34 @@ def _event_slug(name: str, db: Session) -> str:
     return slug
 
 
+def _parse_admin_dt(raw: str) -> datetime | None:
+    """Parse an admin datetime-local value as IST and store it in UTC."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return dt.astimezone(timezone.utc)
+
+
+def _wave_rows(db: Session, event: Event) -> list[dict]:
+    waves = (
+        db.query(EventWave)
+        .filter(EventWave.event_id == event.id)
+        .order_by(EventWave.number, EventWave.id)
+        .all()
+    )
+    rows = []
+    for wave in waves:
+        rows.append({
+            "wave": wave,
+            "released": wave_is_released(wave),
+            "challenges": db.query(func.count()).select_from(Challenge).filter(Challenge.wave_id == wave.id, Challenge.is_deleted.is_(False)).scalar() or 0,
+        })
+    return rows
+
+
 @router.get("/events")
 def events_page(
     request: Request,
@@ -152,6 +183,8 @@ def events_page(
             "challenges": db.query(func.count()).select_from(Challenge).filter(Challenge.event_id == event.id).scalar() or 0,
             "solves": db.query(func.count()).select_from(Solve).join(Challenge, Challenge.id == Solve.challenge_id).filter(Challenge.event_id == event.id).scalar() or 0,
             "submissions": db.query(func.count()).select_from(Submission).join(Challenge, Challenge.id == Submission.challenge_id).filter(Challenge.event_id == event.id).scalar() or 0,
+            "waves": _wave_rows(db, event),
+            "live_now": event_is_live_now(event),
         })
     legacy_challenges = db.query(func.count()).select_from(Challenge).filter(Challenge.event_id.is_(None)).scalar() or 0
     return templates.TemplateResponse(
@@ -164,15 +197,89 @@ def events_page(
 @router.post("/events/create")
 def events_create(
     name: str = Form(""),
+    starts_at: str = Form(""),
+    ends_at: str = Form(""),
+    wave_count: str = Form("1"),
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
     _: None = Depends(verify_csrf),
 ):
     clean = name.strip()[:200] or "CTF Week"
-    event = Event(name=clean, slug=_event_slug(clean, db), status="draft")
+    try:
+        start_dt = _parse_admin_dt(starts_at)
+        end_dt = _parse_admin_dt(ends_at)
+        waves = int(wave_count or "1")
+    except ValueError:
+        return RedirectResponse("/admin/events?msg=Invalid event timing or wave count.", status_code=303)
+    if start_dt is not None and end_dt is not None and end_dt <= start_dt:
+        return RedirectResponse("/admin/events?msg=Event end time must be after start time.", status_code=303)
+    if waves < 1 or waves > 20:
+        return RedirectResponse("/admin/events?msg=Wave count must be between 1 and 20.", status_code=303)
+    event = Event(
+        name=clean,
+        slug=_event_slug(clean, db),
+        status="scheduled" if start_dt is not None else "draft",
+        starts_at=start_dt,
+        ends_at=end_dt,
+    )
     db.add(event)
+    db.flush()
+    for number in range(1, waves + 1):
+        db.add(EventWave(event_id=event.id, number=number, name=f"Wave {number}"))
     db.commit()
-    return RedirectResponse("/admin/events?msg=Event created as draft.", status_code=303)
+    return RedirectResponse("/admin/events?msg=Event created with release waves.", status_code=303)
+
+
+@router.post("/events/{event_id}/waves/add")
+def events_wave_add(
+    event_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404)
+    next_number = (db.query(func.max(EventWave.number)).filter(EventWave.event_id == event.id).scalar() or 0) + 1
+    db.add(EventWave(event_id=event.id, number=next_number, name=f"Wave {next_number}"))
+    db.commit()
+    return RedirectResponse("/admin/events?msg=Wave added.", status_code=303)
+
+
+@router.post("/events/{event_id}/waves/{wave_id}/schedule")
+def events_wave_schedule(
+    event_id: int,
+    wave_id: int,
+    scheduled_release_at: str = Form(""),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    wave = db.get(EventWave, wave_id)
+    if wave is None or wave.event_id != event_id:
+        raise HTTPException(status_code=404)
+    try:
+        wave.scheduled_release_at = _parse_admin_dt(scheduled_release_at)
+    except ValueError:
+        return RedirectResponse("/admin/events?msg=Invalid wave release time.", status_code=303)
+    db.commit()
+    return RedirectResponse("/admin/events?msg=Wave release time saved.", status_code=303)
+
+
+@router.post("/events/{event_id}/waves/{wave_id}/release")
+def events_wave_release(
+    event_id: int,
+    wave_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_csrf),
+):
+    wave = db.get(EventWave, wave_id)
+    if wave is None or wave.event_id != event_id:
+        raise HTTPException(status_code=404)
+    wave.released_at = utc_now()
+    db.commit()
+    return RedirectResponse("/admin/events?msg=Wave is live now.", status_code=303)
 
 
 @router.post("/events/archive-current")
@@ -255,7 +362,54 @@ def _form_from_challenge(ch: Challenge) -> dict:
         ),
         # The flag is never shown back (only its hash is stored).
         "flag": "",
+        "event_id": "" if ch.event_id is None else str(ch.event_id),
+        "wave_id": "" if ch.wave_id is None else str(ch.wave_id),
     }
+
+
+def _challenge_event_wave_options(db: Session) -> tuple[list[Event], list[EventWave]]:
+    events = (
+        db.query(Event)
+        .filter(Event.status != "archived")
+        .order_by(Event.id.desc())
+        .all()
+    )
+    waves = (
+        db.query(EventWave)
+        .join(Event, Event.id == EventWave.event_id)
+        .filter(Event.status != "archived")
+        .order_by(EventWave.event_id.desc(), EventWave.number, EventWave.id)
+        .all()
+    )
+    return events, waves
+
+
+def _parse_event_wave_selection(db: Session, event_raw: str, wave_raw: str) -> tuple[list[str], int | None, int | None]:
+    errors: list[str] = []
+    event_id: int | None
+    if (event_raw or "").strip():
+        try:
+            event_id = int(event_raw)
+        except ValueError:
+            return ["Select a valid event."], None, None
+    else:
+        event_id = default_challenge_event_id(db)
+    if event_id is not None:
+        event = db.get(Event, event_id)
+        if event is None or event.status == "archived":
+            errors.append("Select a non-archived event for this challenge.")
+    wave_id: int | None = None
+    if (wave_raw or "").strip():
+        try:
+            wave_id = int(wave_raw)
+        except ValueError:
+            errors.append("Select a valid release wave.")
+            wave_id = None
+        else:
+            wave = db.get(EventWave, wave_id)
+            if wave is None or wave.event_id != event_id:
+                errors.append("The selected wave does not belong to the selected event.")
+    return errors, event_id, wave_id
 
 
 def _parse_hint_line(line: str, errors: list[str]) -> dict | None:
@@ -382,26 +536,32 @@ def challenges_list(
         db.query(Solve.challenge_id, func.count()).group_by(Solve.challenge_id).all()
     )
     challenges = db.query(Challenge).order_by(Challenge.id).all()
+    event_map = {e.id: e for e in db.query(Event).all()}
+    wave_map = {w.id: w for w in db.query(EventWave).all()}
     return templates.TemplateResponse(
         request=request,
         name="admin/challenges_list.html",
-        context={"challenges": challenges, "solve_counts": solve_counts, "msg": msg},
+        context={"challenges": challenges, "solve_counts": solve_counts, "msg": msg,
+                 "event_map": event_map, "wave_map": wave_map},
     )
 
 
 @router.get("/challenges/new")
-def challenge_new_form(request: Request, _admin: User = Depends(require_admin)):
+def challenge_new_form(request: Request, _admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     """An `error` query param (from the PRG redirect after a failed save)
     is rendered the same way as inline form errors."""
     error = request.query_params.get("error", "")
+    events, waves = _challenge_event_wave_options(db)
+    default_event_id = default_challenge_event_id(db)
     return templates.TemplateResponse(
         request=request,
         name="admin/challenge_form.html",
         context={
-            "form": {}, "errors": [error] if error else [], "challenge": None, "files": [],
+            "form": {"event_id": "" if default_event_id is None else str(default_event_id)},
+            "errors": [error] if error else [], "challenge": None, "files": [],
             "has_flag": False,
             "categories": CHALLENGE_CATEGORIES, "action_url": "/admin/challenges/new",
-            "file_count": 1,
+            "file_count": 1, "events": events, "waves": waves,
         },
     )
 
@@ -417,6 +577,8 @@ async def challenge_create(
     max_attempts: str = Form(""),
     hints: str = Form(""),
     flag: str = Form(""),
+    event_id: str = Form(""),
+    wave_id: str = Form(""),
     files: list[UploadFile] | None = None,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
@@ -424,8 +586,10 @@ async def challenge_create(
 ):
     form = {"title": title, "category": category, "custom_category": custom_category,
             "description": description, "points": points, "max_attempts": max_attempts,
-            "hints": hints, "flag": flag}
+            "hints": hints, "flag": flag, "event_id": event_id, "wave_id": wave_id}
     errors, clean = _parse_challenge_form(form)
+    wave_errors, selected_event_id, selected_wave_id = _parse_event_wave_selection(db, event_id, wave_id)
+    errors.extend(wave_errors)
     if errors:
         # PRG: the error travels in the query string. Field values are
         # lost on the redirect — the admin re-types them (noted in
@@ -435,7 +599,7 @@ async def challenge_create(
             status_code=303,
         )
     # New challenges always start as drafts (brief: visible after publishing).
-    challenge = Challenge(author_id=admin.id, is_published=False, event_id=default_challenge_event_id(db), **clean)
+    challenge = Challenge(author_id=admin.id, is_published=False, event_id=selected_event_id, wave_id=selected_wave_id, **clean)
     db.add(challenge)
     db.commit()
     await save_uploaded_files(challenge.id, files)
@@ -451,6 +615,7 @@ def challenge_edit_form(
 ):
     challenge = _get_challenge_or_404(db, challenge_id)
     error = request.query_params.get("error", "")
+    events, waves = _challenge_event_wave_options(db)
     return templates.TemplateResponse(
         request=request,
         name="admin/challenge_form.html",
@@ -462,6 +627,7 @@ def challenge_edit_form(
             "categories": CHALLENGE_CATEGORIES,
             "action_url": f"/admin/challenges/{challenge.id}/edit",
             "file_count": max(1, len(list_original_files(challenge.id))),
+            "events": events, "waves": waves,
         },
     )
 
@@ -478,6 +644,8 @@ async def challenge_edit(
     max_attempts: str = Form(""),
     hints: str = Form(""),
     flag: str = Form(""),
+    event_id: str = Form(""),
+    wave_id: str = Form(""),
     files: list[UploadFile] | None = None,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
@@ -486,8 +654,12 @@ async def challenge_edit(
     challenge = _get_challenge_or_404(db, challenge_id)
     form = {"title": title, "category": category, "custom_category": custom_category,
             "description": description, "points": points, "max_attempts": max_attempts,
-            "hints": hints, "flag": flag}
+            "hints": hints, "flag": flag, "event_id": event_id, "wave_id": wave_id}
     errors, clean = _parse_challenge_form(form, existing_sha=challenge.flag_sha256)
+    wave_errors, selected_event_id, selected_wave_id = _parse_event_wave_selection(db, event_id, wave_id)
+    errors.extend(wave_errors)
+    if (selected_event_id != challenge.event_id or selected_wave_id != challenge.wave_id) and db.query(Submission).filter(Submission.challenge_id == challenge.id).first() is not None:
+        errors.append("Event/wave cannot be changed after submissions exist for this challenge.")
     if errors:
         # PRG: the error travels in the query string (field values are
         # lost on the redirect — see UI-CHANGES.md).
@@ -498,6 +670,8 @@ async def challenge_edit(
         )
     for key, value in clean.items():
         setattr(challenge, key, value)
+    challenge.event_id = selected_event_id
+    challenge.wave_id = selected_wave_id
     db.commit()
     await save_uploaded_files(challenge.id, files)
     return RedirectResponse(f"/admin/challenges/{challenge.id}/edit", status_code=303)
