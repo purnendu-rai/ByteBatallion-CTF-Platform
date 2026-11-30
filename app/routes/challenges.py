@@ -20,6 +20,7 @@ from app.flag_engine import list_original_files
 from app.storage import get_storage
 from app.models import (
     Challenge,
+    Event,
     HintUnlock,
     Solve,
     Submission,
@@ -27,6 +28,7 @@ from app.models import (
     active_event,
     announcing_soon,
     ctf_state,
+    events_exist,
     normalized_hints,
 )
 from app.security import login_redirect, require_user, verify_csrf
@@ -51,7 +53,13 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
     is_admin = user.role == "admin"
     event = active_event(db)
     soon = announcing_soon(db)
-    show_cards = (cfg["phase"] != "before" or is_admin) and (not soon or is_admin)
+    has_events = events_exist(db)
+    # The Challenges section is only for the live event. Once an event is
+    # archived, its challenges live under /events for everyone, admins
+    # included; admin management/preview stays in the admin area.
+    show_cards = (cfg["phase"] != "before" or is_admin) and not soon
+    if has_events and event is None:
+        show_cards = False
     groups: list[tuple[str, list[dict]]] = []
     first_bloods: dict[int, str] = {}
     solved_ids: set[int] = set()
@@ -64,7 +72,7 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
             .join(Challenge, Challenge.id == Solve.challenge_id)
             .filter(Solve.user_id == user.id, Solve.is_rejected.is_(False))
         )
-        if event is not None:
+        if has_events:
             solved_query = solved_query.filter(Challenge.event_id == event.id)
         solved_ids = {row.challenge_id for row in solved_query.all()}
         # Solve counts count only solves that still score: a banned
@@ -80,7 +88,7 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
                        & (User.is_banned.is_(False)))
             .filter(Challenge.is_published.is_(True), Challenge.is_deleted.is_(False))
         )
-        if event is not None:
+        if has_events:
             rows_query = rows_query.filter(Challenge.event_id == event.id)
         rows = (
             rows_query
@@ -110,7 +118,7 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
             .join(Challenge, Challenge.id == Solve.challenge_id)
             .filter(User.is_banned.is_(False), Solve.is_rejected.is_(False))
         )
-        if event is not None:
+        if has_events:
             earliest_query = earliest_query.filter(Challenge.event_id == event.id)
         earliest = earliest_query.group_by(Solve.challenge_id).subquery()
         first_bloods_query = (
@@ -121,7 +129,7 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
                    & (earliest.c.t == Solve.solved_at))
             .filter(User.is_banned.is_(False), Solve.is_rejected.is_(False))
         )
-        if event is not None:
+        if has_events:
             first_bloods_query = first_bloods_query.filter(Challenge.event_id == event.id)
         first_bloods = dict(first_bloods_query.all())
     return templates.TemplateResponse(
@@ -129,6 +137,29 @@ def board(request: Request, user=Depends(require_user), db: Session = Depends(ge
         context={"groups": groups, "first_bloods": first_bloods,
                  "cfg": cfg, "solved_ids": solved_ids, "show_cards": show_cards,
                  "active_event": event, "announcing_soon": soon})
+
+
+def _live_challenge_redirect(db: Session, challenge: Challenge, user) -> RedirectResponse | None:
+    """Keep /challenges scoped to the live event once events exist.
+
+    Archived challenges are viewed from their event archive. Draft-event
+    challenges remain previewable by admins through the direct detail URL,
+    but they do not appear on the board until their event is live.
+    """
+    if not events_exist(db):
+        return None
+    event = active_event(db)
+    if event is not None and challenge.event_id == event.id:
+        return None
+    if challenge.event_id is not None:
+        owner = db.get(Event, challenge.event_id)
+        if owner is not None and owner.status == "draft" and user.role == "admin":
+            return None
+        if owner is not None:
+            return RedirectResponse(
+                f"/events/{owner.id}/challenges/{challenge.id}", status_code=303
+            )
+    raise HTTPException(status_code=404)
 
 
 @router.get("/{challenge_id}")
@@ -145,6 +176,9 @@ def detail(
         raise HTTPException(status_code=404)
     if not challenge.is_published and user.role != "admin":
         raise HTTPException(status_code=404)
+    redirect = _live_challenge_redirect(db, challenge, user)
+    if redirect is not None:
+        return redirect
     # Before the CTF starts, players are redirected to the countdown board.
     if ctf_state(db)["phase"] == "before" and user.role != "admin":
         return RedirectResponse("/challenges", status_code=303)
@@ -230,6 +264,8 @@ def _get_challenge_or_404(db: Session, challenge_id: int, user) -> Challenge:
     if challenge is None or challenge.is_deleted or (
         not challenge.is_published and user.role != "admin"
     ):
+        raise HTTPException(status_code=404)
+    if _live_challenge_redirect(db, challenge, user) is not None:
         raise HTTPException(status_code=404)
     return challenge
 

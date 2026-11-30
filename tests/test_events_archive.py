@@ -103,10 +103,10 @@ def make_challenge(db, author, *, title: str, flag: str, points: int, event_id=N
     return challenge
 
 
-def submit(client: TestClient, cid: int, flag: str):
+def submit(client: TestClient, cid: int, flag: str, csrf_path: str | None = None):
     return client.post(
         f"/submit/{cid}",
-        data={"csrf_token": get_csrf(client, f"/challenges/{cid}"), "flag": flag},
+        data={"csrf_token": get_csrf(client, csrf_path or f"/challenges/{cid}"), "flag": flag},
         follow_redirects=False,
     )
 
@@ -154,15 +154,28 @@ def test_archive_current_preserves_data_and_shows_announcing_soon():
     board = player.get("/challenges").text
     assert "Next CTF Week — Announcing Soon" in board
     assert "Old Week Challenge" not in board
+    admin_board = admin_client.get("/challenges").text
+    assert "Next CTF Week — Announcing Soon" in admin_board
+    assert "Old Week Challenge" not in admin_board
     assert "Next CTF Week — Announcing Soon" in player.get("/scoreboard").text
+
+    direct = player.get(f"/challenges/{old_id}", follow_redirects=False)
+    assert direct.status_code == 303
+    assert direct.headers["location"] == f"/events/{event_id}/challenges/{old_id}"
 
     archive = player.get(f"/events/{event_id}").text
     assert "Old Week Challenge" in archive
+    assert f'href="/events/{event_id}/challenges/{old_id}"' in archive
     assert "eventplayer" in archive
     assert scoreboard_row(player, "eventplayer", f"/events/{event_id}") == (100, 1)
 
+    archived_detail = player.get(f"/events/{event_id}/challenges/{old_id}").text
+    assert "Old Week Challenge" in archived_detail
+    assert "Test challenge." in archived_detail
+    assert "Submit flag" not in archived_detail
+
     # Archived challenges are read-only: no new submission is logged.
-    r = submit(player, old_id, OLD_FLAG)
+    r = submit(player, old_id, OLD_FLAG, csrf_path="/challenges")
     assert r.headers["location"].endswith("result=ended")
     db = SessionLocal()
     try:
@@ -218,6 +231,9 @@ def test_new_event_starts_with_fresh_leaderboard():
     board = player.get("/challenges").text
     assert "Fresh Challenge" in board
     assert "Archived Challenge" not in board
+    admin_board = admin_client.get("/challenges").text
+    assert "Fresh Challenge" in admin_board
+    assert "Archived Challenge" not in admin_board
     assert scoreboard_row(player, "freshplayer") == (0, 0)
 
     submission_rate_limiter.reset_all()

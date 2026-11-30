@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ challenge.title }} — {{ event.name }}{% endblock %}
+{% block content %}
+<a class="back-link" href="/events/{{ event.id }}">[&lt;] BACK TO {{ event.name | upper }}</a>
+<section class="card detail-card">
+  <div class="detail-head">
+    <h1>{{ challenge.title }}</h1>
+    <div class="detail-meta">
+      <span class="badge">{{ challenge.category }}</span>
+      <span class="pts">{{ challenge.points }} points</span>
+      <span class="muted">{{ solve_count }} solves</span>
+      <span class="badge">{{ event.status }}</span>
+    </div>
+  </div>
+  {% if event.status == "archived" %}
+    <div class="banner-warn">This challenge belongs to an archived event. It is preserved here for viewing; submissions are closed.</div>
+  {% endif %}
+  <div class="detail-desc">{{ challenge.description | urlize(target="_blank", rel="noopener") }}</div>
+
+  <h2>Files</h2>
+  {% if has_files %}
+    <ul class="files">
+      {% for f in files %}
+        <li><a class="btn btn-small" href="/events/{{ event.id }}/challenges/{{ challenge.id }}/download/{{ f }}">{{ f }}</a></li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="muted">This challenge has no files.</p>
+  {% endif %}
+</section>
+{% endblock %}

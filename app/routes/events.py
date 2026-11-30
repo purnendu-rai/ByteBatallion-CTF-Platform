@@ -14,9 +14,11 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.flag_engine import list_original_files
 from app.models import Challenge, Event, Solve, Submission, User, active_event
 from app.routes.scoreboard import ranked_players
 from app.security import require_user
+from app.storage import get_storage
 
 router = APIRouter(prefix="/events", tags=["events"])
 from app.timeutil import format_ist
@@ -99,3 +101,65 @@ def event_detail(
             "recent_solves": recent_solves,
         },
     )
+
+
+def _get_event_challenge(db: Session, event_id: int, challenge_id: int, user) -> tuple[Event, Challenge]:
+    event = db.get(Event, event_id)
+    if event is None:
+        raise HTTPException(status_code=404)
+    if event.status == "draft" and user.role != "admin":
+        raise HTTPException(status_code=404)
+    challenge = db.get(Challenge, challenge_id)
+    if (
+        challenge is None
+        or challenge.is_deleted
+        or challenge.event_id != event.id
+        or (not challenge.is_published and user.role != "admin")
+    ):
+        raise HTTPException(status_code=404)
+    return event, challenge
+
+
+@router.get("/{event_id}/challenges/{challenge_id}")
+def event_challenge_detail(
+    event_id: int,
+    challenge_id: int,
+    request: Request,
+    user=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    event, challenge = _get_event_challenge(db, event_id, challenge_id, user)
+    solve_count = (
+        db.query(func.count()).select_from(Solve)
+        .join(User, User.id == Solve.user_id)
+        .filter(
+            Solve.challenge_id == challenge.id,
+            User.is_banned.is_(False),
+            Solve.is_rejected.is_(False),
+        )
+        .scalar()
+    )
+    files = list_original_files(challenge.id)
+    return templates.TemplateResponse(
+        request=request,
+        name="events/challenge_detail.html",
+        context={
+            "event": event,
+            "challenge": challenge,
+            "solve_count": solve_count,
+            "files": files,
+            "has_files": bool(files),
+        },
+    )
+
+
+@router.get("/{event_id}/challenges/{challenge_id}/download/{filename}")
+def event_challenge_download(
+    event_id: int,
+    challenge_id: int,
+    filename: str,
+    user=Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    _event, challenge = _get_event_challenge(db, event_id, challenge_id, user)
+    return get_storage().download_response(challenge.id, filename)

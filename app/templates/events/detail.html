@@ -33,7 +33,7 @@
 <h2>Challenges</h2>
 <div class="board-grid">
   {% for item in challenges %}
-    <a class="chal-card" href="/challenges/{{ item.challenge.id }}">
+    <a class="chal-card" href="{% if event.status == 'live' %}/challenges/{{ item.challenge.id }}{% else %}/events/{{ event.id }}/challenges/{{ item.challenge.id }}{% endif %}">
       <div class="chal-title">{{ item.challenge.title }}</div>
       <div class="chal-meta"><span class="badge">{{ item.challenge.category }}</span></div>
       <div class="chal-stats">
