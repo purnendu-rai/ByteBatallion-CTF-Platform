@@ -29,9 +29,10 @@ def _normalize_database_url(url: str) -> str:
 
 def _build_engine(database_url: str | None = None,
                   turso_auth_token: str | None = None):
+    settings = get_settings()
     url = _normalize_database_url(
         database_url if database_url is not None
-        else get_settings().database_url)
+        else (settings.turso_database_url or settings.database_url))
     if url.startswith("sqlite+libsql://"):
         # Remote Turso database: the dialect needs the auth token, and a
         # missing token would only fail on first connect with a cryptic

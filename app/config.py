@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     # libsql:// URL. NEVER commit a real token — set it in the host
     # dashboard, not in render.yaml or .env.
     turso_auth_token: str | None = None
+    # Optional override for hosts that force their own DATABASE_URL
+    # (e.g. Antideploy auto-sets one): when set, this Turso URL wins.
+    turso_database_url: str | None = None
     # Backblaze B2 (S3-compatible) file storage — v3.3. When
     # B2_BUCKET_NAME is set, challenge files live in B2 instead of the
     # host's ephemeral disk; when unset, files stay on local disk (the
