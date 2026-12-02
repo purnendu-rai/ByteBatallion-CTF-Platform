@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.config import get_settings
 from app.create_admin import bootstrap_admin_from_env
@@ -36,10 +37,39 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="BYTE_BATALLION_CTF_PLATFORM - CTF Platform", lifespan=lifespan)
 
+# Bandwidth fix: gzip every response of 500+ bytes (HTML/CSS/JS shrink
+# ~5-8x on the wire). Render's free workspace allows 5 GB/month of
+# outbound bandwidth, so response size is the budget that matters.
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+class CachedStaticFiles(StaticFiles):
+    """Static files with explicit cache lifetimes (bandwidth fix).
+
+    Images under img/ are never edited in place — a replacement ships
+    under a new filename — so they cache for 30 days as immutable.
+    CSS/JS change between deploys, so they get one day. Everything
+    else keeps Starlette's default revalidation behaviour. HTML pages
+    are untouched: the session middleware still marks every non-static
+    HTML response no-store.
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        rel = path.replace("\\", "/").lstrip("/")
+        if rel.startswith("img/"):
+            response.headers["Cache-Control"] = (
+                "public, max-age=2592000, immutable"
+            )
+        elif rel.startswith(("css/", "js/")):
+            response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
+
+
 from app.timeutil import format_ist
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 templates.env.filters["ist"] = format_ist
-app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+app.mount("/static", CachedStaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 # Routers are filled in phase by phase (brief, Section 4).
 for router in (

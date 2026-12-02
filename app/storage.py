@@ -26,8 +26,12 @@ B2 key layout mirrors the disk layout:
 Security notes:
 - B2 credentials are NEVER logged and NEVER appear in error messages
   or responses; a B2 failure surfaces as a generic 502.
-- Downloads are always served by the app (login-gated route), never
-  by a public B2 URL — the bucket stays private.
+- Downloads always start at the app's login-gated route. The B2
+  backend then redirects to a presigned URL that expires after
+  5 minutes, so file bytes travel B2 -> browser instead of through
+  the app host (whose free tier meters outbound bandwidth). The
+  bucket itself stays private; only someone who passed the app's
+  login + challenge checks ever receives a presigned URL.
 - ``delete_files()`` exists for cleanup but is NOT wired to the
   challenge soft-delete: like the local disk before it, a soft-deleted
   challenge keeps its files (parity with the pre-v3.3 behaviour).
@@ -39,8 +43,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from starlette.concurrency import iterate_in_threadpool
+from fastapi.responses import FileResponse, RedirectResponse, Response
 
 from app import flag_engine
 from app.config import Settings, get_settings
@@ -258,40 +261,41 @@ class B2ChallengeStorage:
         safe = flag_engine.sanitize_filename(filename)
         if safe is None or safe != filename:
             raise HTTPException(status_code=404)
+        key = _b2_key(challenge_id, safe)
+        # Existence check first, so a missing file still 404s from the
+        # app instead of redirecting to a B2 error page.
         try:
-            obj = self.client.get_object(
-                Bucket=self.bucket, Key=_b2_key(challenge_id, safe)
-            )
+            head = self.client.head_object(Bucket=self.bucket, Key=key)
         except ClientError as exc:
             if self._client_error_404(exc):
                 raise HTTPException(status_code=404) from exc
             raise HTTPException(
                 status_code=502, detail="Could not fetch the file — try again."
             ) from exc
-        body = obj["Body"]
-        content_type = obj.get("ContentType") or (
+        content_type = head.get("ContentType") or (
             mimetypes.guess_type(safe)[0] or "application/octet-stream"
         )
-
-        def _chunks():
-            while True:
-                data = body.read(CHUNK)
-                if not data:
-                    break
-                yield data
-
-        headers = {
-            "Content-Disposition": f'attachment; filename="{safe}"',
-        }
-        if obj.get("ContentLength") is not None:
-            headers["Content-Length"] = str(obj["ContentLength"])
-        # The B2 body is a blocking stream — iterate it in a threadpool
-        # so a big download never stalls the event loop.
-        return StreamingResponse(
-            iterate_in_threadpool(_chunks()),
-            media_type=content_type,
-            headers=headers,
-        )
+        # Bandwidth fix: hand the browser a 5-minute presigned URL so
+        # the file bytes flow B2 -> browser and never count against
+        # the app host's outbound bandwidth allowance.
+        try:
+            url = self.client.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": key,
+                    "ResponseContentDisposition": (
+                        f'attachment; filename="{safe}"'
+                    ),
+                    "ResponseContentType": content_type,
+                },
+                ExpiresIn=300,
+            )
+        except ClientError as exc:
+            raise HTTPException(
+                status_code=502, detail="Could not fetch the file — try again."
+            ) from exc
+        return RedirectResponse(url, status_code=302)
 
     def delete_files(self, challenge_id: int) -> None:
         from botocore.exceptions import ClientError

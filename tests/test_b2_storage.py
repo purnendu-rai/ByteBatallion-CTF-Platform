@@ -3,7 +3,8 @@
 Acceptance:
 - with B2_* unset, everything behaves exactly as before (local disk)
 - with B2_* set, challenge files round-trip through the bucket:
-  upload -> list -> download returns the same bytes
+  upload -> list -> download redirects to a presigned B2 URL
+  (bandwidth fix: bytes no longer stream through the app host)
 - the upload gates (extension blocklist, size cap) apply identically
   on the B2 backend, and a partial B2 config refuses loudly
 - downloads stay login-gated and traversal-safe on both backends
@@ -58,6 +59,7 @@ class FakeS3Client:
 
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+        self.presign_calls: list[dict] = []
 
     def upload_fileobj(self, fp, bucket, key, ExtraArgs=None):
         self.objects[key] = fp.read()
@@ -73,6 +75,27 @@ class FakeS3Client:
             "ContentLength": len(self.objects[Key]),
             "ContentType": "text/plain",
         }
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            # Real S3/B2 HEAD 404s carry the bare "404" code.
+            raise ClientError(
+                {"Error": {"Code": "404", "Message": "not found"}},
+                "HeadObject",
+            )
+        return {
+            "ContentLength": len(self.objects[Key]),
+            "ContentType": "text/plain",
+        }
+
+    def generate_presigned_url(self, ClientMethod, Params=None, ExpiresIn=None):
+        self.presign_calls.append(
+            {"method": ClientMethod, "params": Params, "expires": ExpiresIn}
+        )
+        return (
+            f"https://fake-b2.example/{Params['Bucket']}/{Params['Key']}"
+            f"?expires={ExpiresIn}"
+        )
 
     def get_paginator(self, name):
         assert name == "list_objects_v2"
@@ -252,6 +275,45 @@ def test_b2_download_missing_and_traversal_are_404():
     assert exc.value.status_code == 404
 
 
+def test_b2_download_redirects_to_presigned_url():
+    """Bandwidth fix: downloads 302 to a 5-minute presigned B2 URL
+    instead of streaming the bytes through the app host."""
+    storage, fake = b2_storage()
+    fake.objects["challenges/7/originals/note.txt"] = FILE_BODY
+    resp = storage.download_response(7, "note.txt")
+    assert resp.status_code == 302
+    assert resp.headers["location"] == (
+        "https://fake-b2.example/bytebatallion-files/"
+        "challenges/7/originals/note.txt?expires=300"
+    )
+    (call,) = fake.presign_calls
+    assert call["method"] == "get_object"
+    assert call["expires"] == 300
+    assert call["params"]["Bucket"] == "bytebatallion-files"
+    assert call["params"]["Key"] == "challenges/7/originals/note.txt"
+    assert call["params"]["ResponseContentDisposition"] == (
+        'attachment; filename="note.txt"'
+    )
+    assert call["params"]["ResponseContentType"] == "text/plain"
+
+
+def test_b2_download_head_failure_is_502():
+    """A non-404 B2 error on the existence check surfaces as 502,
+    matching the pre-redirect behaviour."""
+
+    class BrokenHeadClient(FakeS3Client):
+        def head_object(self, Bucket, Key):
+            raise ClientError(
+                {"Error": {"Code": "InternalError", "Message": "boom"}},
+                "HeadObject",
+            )
+
+    storage = B2ChallengeStorage(b2_settings(), client=BrokenHeadClient())
+    with pytest.raises(HTTPException) as exc:
+        storage.download_response(7, "note.txt")
+    assert exc.value.status_code == 502
+
+
 # --- B2 end-to-end through the HTTP routes ---------------------------------------
 
 
@@ -277,9 +339,15 @@ def test_b2_upload_and_download_via_http():
     make_player("player1")
     with TestClient(app) as player_client:
         login(player_client, "player1")
-        dl = player_client.get(f"/challenges/{cid}/download/note.txt")
-        assert dl.status_code == 200
-        assert dl.content == FILE_BODY
+        # Bandwidth fix: the download 302-redirects to a presigned B2
+        # URL; the bytes no longer stream through the app.
+        dl = player_client.get(f"/challenges/{cid}/download/note.txt",
+                               follow_redirects=False)
+        assert dl.status_code == 302
+        assert dl.headers["location"] == (
+            "https://fake-b2.example/bytebatallion-files/"
+            f"challenges/{cid}/originals/note.txt?expires=300"
+        )
         # Missing file -> 404 for a logged-in player.
         assert player_client.get(
             f"/challenges/{cid}/download/ghost.txt").status_code == 404

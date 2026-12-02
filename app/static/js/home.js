@@ -13,6 +13,18 @@
 (function () {
   'use strict';
 
+  // Portrait fallback (bandwidth fix): portraits ship as WebP now. If a
+  // WebP file ever fails to load, swap in the PNG original once so a
+  // card never renders broken. Capture phase: img error events do not
+  // bubble, but they do descend from the document.
+  document.addEventListener('error', function (e) {
+    var t = e.target;
+    if (t && t.tagName === 'IMG' && /\.webp($|\?)/.test(t.src) && !t.dataset.pngFallback) {
+      t.dataset.pngFallback = '1';
+      t.src = t.src.replace(/\.webp($|\?)/, '.png$1');
+    }
+  }, true);
+
   var reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (reduced) return; // final state renders as-is; no boot, no typing.
 
