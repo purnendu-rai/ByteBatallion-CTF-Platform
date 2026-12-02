@@ -43,6 +43,35 @@ app = FastAPI(title="BYTE_BATALLION_CTF_PLATFORM - CTF Platform", lifespan=lifes
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
+class ForwardedHostMiddleware:
+    """Use X-Forwarded-Host as the Host behind the platform proxy.
+
+    Some hosts (Antideploy/Fly) forward requests with an internal Host
+    header, so url_for() would emit internal http:// URLs that browsers
+    block as mixed content on the public https page. In prod the app is
+    only reachable through the platform proxy, so its forwarded host is
+    the public one.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket") and get_settings().environment == "prod":
+            headers = dict(scope.get("headers") or [])
+            forwarded_host = headers.get(b"x-forwarded-host")
+            if forwarded_host:
+                scope = dict(scope)
+                scope["headers"] = [
+                    (k, forwarded_host if k == b"host" else v)
+                    for k, v in scope["headers"]
+                ]
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(ForwardedHostMiddleware)
+
+
 class CachedStaticFiles(StaticFiles):
     """Static files with explicit cache lifetimes (bandwidth fix).
 

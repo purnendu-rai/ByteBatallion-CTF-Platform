@@ -13,6 +13,12 @@ def main() -> None:
         host=settings.host,
         port=settings.port,
         reload=settings.debug,
+        # Behind the host's proxy (Render/Antideploy) the request scheme
+        # and host arrive via X-Forwarded-* headers; trusting them keeps
+        # generated URLs on the public https address instead of the
+        # internal http one (mixed-content breakage otherwise).
+        proxy_headers=True,
+        forwarded_allow_ips="*" if settings.environment == "prod" else "127.0.0.1",
     )
 
 
