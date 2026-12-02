@@ -60,9 +60,25 @@ class FakeS3Client:
     def __init__(self):
         self.objects: dict[str, bytes] = {}
         self.presign_calls: list[dict] = []
+        self.copy_calls: list[dict] = []
+        self.dispositions: dict[str, str] = {}
 
     def upload_fileobj(self, fp, bucket, key, ExtraArgs=None):
         self.objects[key] = fp.read()
+        if ExtraArgs and ExtraArgs.get("ContentDisposition"):
+            self.dispositions[key] = ExtraArgs["ContentDisposition"]
+
+    def copy_object(self, Bucket, Key, CopySource, MetadataDirective=None,
+                    Metadata=None, ContentType=None, ContentDisposition=None):
+        self.copy_calls.append({
+            "Bucket": Bucket, "Key": Key, "CopySource": CopySource,
+            "MetadataDirective": MetadataDirective,
+            "ContentType": ContentType,
+            "ContentDisposition": ContentDisposition,
+        })
+        if ContentDisposition:
+            self.dispositions[Key] = ContentDisposition
+        return {}
 
     def get_object(self, Bucket, Key):
         if Key not in self.objects:
@@ -83,10 +99,14 @@ class FakeS3Client:
                 {"Error": {"Code": "404", "Message": "not found"}},
                 "HeadObject",
             )
-        return {
+        head = {
             "ContentLength": len(self.objects[Key]),
             "ContentType": "text/plain",
+            "Metadata": {},
         }
+        if Key in self.dispositions:
+            head["ContentDisposition"] = self.dispositions[Key]
+        return head
 
     def generate_presigned_url(self, ClientMethod, Params=None, ExpiresIn=None):
         self.presign_calls.append(
@@ -291,10 +311,46 @@ def test_b2_download_redirects_to_presigned_url():
     assert call["expires"] == 300
     assert call["params"]["Bucket"] == "bytebatallion-files"
     assert call["params"]["Key"] == "challenges/7/originals/note.txt"
-    assert call["params"]["ResponseContentDisposition"] == (
-        'attachment; filename="note.txt"'
-    )
-    assert call["params"]["ResponseContentType"] == "text/plain"
+    # B2 rejects response-* overrides on presigned URLs
+    # ("b2ContentDisposition is prohibited for unauthenticated
+    # requests"), so they must never be sent.
+    assert "ResponseContentDisposition" not in call["params"]
+    assert "ResponseContentType" not in call["params"]
+    # The seeded object had no stored disposition, so the download
+    # fixed it in place with a metadata-replace copy.
+    (copy,) = fake.copy_calls
+    assert copy["MetadataDirective"] == "REPLACE"
+    assert copy["ContentDisposition"] == 'attachment; filename="note.txt"'
+    assert copy["ContentType"] == "text/plain"
+
+
+def test_b2_download_skips_copy_when_disposition_stored():
+    storage, fake = b2_storage()
+    key = "challenges/7/originals/note.txt"
+    fake.objects[key] = FILE_BODY
+    fake.dispositions[key] = 'attachment; filename="note.txt"'
+    resp = storage.download_response(7, "note.txt")
+    assert resp.status_code == 302
+    assert fake.copy_calls == []
+
+
+def test_b2_download_copy_failure_still_redirects():
+    """The metadata fix is best effort: if B2 refuses the copy, the
+    plain presigned URL still serves the file instead of a 502."""
+
+    class BrokenCopyClient(FakeS3Client):
+        def copy_object(self, **kwargs):
+            raise ClientError(
+                {"Error": {"Code": "InternalError", "Message": "boom"}},
+                "CopyObject",
+            )
+
+    fake = BrokenCopyClient()
+    fake.objects["challenges/7/originals/note.txt"] = FILE_BODY
+    storage = B2ChallengeStorage(b2_settings(), client=fake)
+    resp = storage.download_response(7, "note.txt")
+    assert resp.status_code == 302
+    assert "ResponseContentDisposition" not in fake.presign_calls[0]["params"]
 
 
 def test_b2_download_head_failure_is_502():

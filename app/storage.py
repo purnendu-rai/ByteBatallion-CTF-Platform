@@ -243,7 +243,16 @@ class B2ChallengeStorage:
                     spool,
                     self.bucket,
                     _b2_key(challenge_id, safe),
-                    ExtraArgs={"ContentType": content_type},
+                    ExtraArgs={
+                        "ContentType": content_type,
+                        # Stored on the object itself: B2 rejects the
+                        # per-request response-content-disposition
+                        # override on presigned URLs, so the attachment
+                        # disposition has to live in object metadata.
+                        "ContentDisposition": (
+                            f'attachment; filename="{safe}"'
+                        ),
+                    },
                 )
             except ClientError as exc:
                 raise HTTPException(
@@ -275,6 +284,28 @@ class B2ChallengeStorage:
         content_type = head.get("ContentType") or (
             mimetypes.guess_type(safe)[0] or "application/octet-stream"
         )
+        # B2 rejects the response-content-disposition override on
+        # presigned (query-authenticated) URLs with
+        # "b2ContentDisposition is prohibited for unauthenticated
+        # requests", so the attachment disposition must be stored on
+        # the object. Uploads set it now; older objects get it fixed
+        # in place with a server-side metadata copy on first download.
+        # Best effort: if the copy fails, the plain presigned URL
+        # still serves the file.
+        disposition = f'attachment; filename="{safe}"'
+        if head.get("ContentDisposition") != disposition:
+            try:
+                self.client.copy_object(
+                    Bucket=self.bucket,
+                    Key=key,
+                    CopySource={"Bucket": self.bucket, "Key": key},
+                    MetadataDirective="REPLACE",
+                    Metadata=head.get("Metadata") or {},
+                    ContentType=content_type,
+                    ContentDisposition=disposition,
+                )
+            except ClientError:
+                pass
         # Bandwidth fix: hand the browser a 5-minute presigned URL so
         # the file bytes flow B2 -> browser and never count against
         # the app host's outbound bandwidth allowance.
@@ -284,10 +315,6 @@ class B2ChallengeStorage:
                 Params={
                     "Bucket": self.bucket,
                     "Key": key,
-                    "ResponseContentDisposition": (
-                        f'attachment; filename="{safe}"'
-                    ),
-                    "ResponseContentType": content_type,
                 },
                 ExpiresIn=300,
             )
