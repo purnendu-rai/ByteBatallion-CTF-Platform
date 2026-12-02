@@ -353,6 +353,25 @@ def test_b2_download_copy_failure_still_redirects():
     assert "ResponseContentDisposition" not in fake.presign_calls[0]["params"]
 
 
+def test_b2_client_presigns_with_sigv4_and_endpoint_region():
+    """Regression: without region_name + s3v4, botocore presigns
+    with legacy SigV2 query auth, which B2 treats as
+    unauthenticated ("bucket is not authorized" on the private
+    bucket) even though header-signed requests work."""
+    storage = B2ChallengeStorage(b2_settings())
+    url = storage.client.generate_presigned_url(
+        "get_object",
+        Params={
+            "Bucket": "bytebatallion-files",
+            "Key": "challenges/7/originals/note.txt",
+        },
+        ExpiresIn=300,
+    )
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url
+    assert "us-west-000" in url  # region derived from the endpoint
+    assert "AWSAccessKeyId" not in url  # no SigV2 query auth
+
+
 def test_b2_download_head_failure_is_502():
     """A non-404 B2 error on the existence check surfaces as 502,
     matching the pre-redirect behaviour."""

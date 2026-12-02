@@ -41,6 +41,7 @@ import mimetypes
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
@@ -52,6 +53,17 @@ from app.config import Settings, get_settings
 # spill to a temp file — a 50 MB upload never holds 50 MB in RAM.
 SPOOL_MAX_MEMORY = 8 * 1024 * 1024
 CHUNK = 1024 * 1024
+
+
+def _b2_region_from_endpoint(endpoint: str | None) -> str | None:
+    """Region from an ``s3.<region>.backblazeb2.com`` endpoint host."""
+    if not endpoint:
+        return None
+    host = urlparse(endpoint).hostname or ""
+    parts = host.split(".")
+    if len(parts) >= 3 and parts[0] == "s3":
+        return parts[1]
+    return None
 
 
 def _b2_key(challenge_id: int, filename: str) -> str:
@@ -179,16 +191,26 @@ class B2ChallengeStorage:
         else:
             try:
                 import boto3
+                from botocore.config import Config
             except ImportError as exc:  # pragma: no cover - boto3 is pinned
                 raise RuntimeError(
                     "boto3 is required for B2 file storage — "
                     "install it with: pip install -r requirements.txt"
                 ) from exc
+            # B2 only accepts SigV4. Without an explicit region and
+            # signature version, botocore presigns URLs with legacy
+            # SigV2 query auth, which B2 treats as unauthenticated
+            # ("bucket is not authorized" on private buckets) even
+            # though header-signed requests work. Derive the region
+            # from the endpoint host (s3.<region>.backblazeb2.com).
+            region = _b2_region_from_endpoint(settings.b2_endpoint)
             self.client = boto3.client(
                 "s3",
                 endpoint_url=settings.b2_endpoint,
                 aws_access_key_id=settings.b2_key_id,
                 aws_secret_access_key=settings.b2_application_key,
+                region_name=region,
+                config=Config(signature_version="s3v4"),
             )
 
     # -- helpers ---------------------------------------------------------------
